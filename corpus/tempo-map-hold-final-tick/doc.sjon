@@ -1,0 +1,15 @@
+; tempo-map-hold-final-tick: the seconds-domain :end hold lands ON :dur
+; under a tempo map whose numbers are not dyadic-exact. 120 bpm to 4bar,
+; then 166 — the last nine bars take 13.012… s, so `loop_secs`
+; (secondsFromTick :dur) does not survive the round trip back through the
+; one mul+floor: converted, it lands one tick short. tempo-map-hold's
+; 120→240 map happens to round-trip exactly and cannot see that. A
+; `hold`-eased key sits ON 13bar, so the frame at :dur — the step taken,
+; the clock lanes at 52b — differs bit for bit from the frame one tick
+; before it.
+(transport :bpm 120 :meter [4 4] :dur 13bar :end hold :emit [beat t])
+(tempo :at 4bar :bpm 166)
+
+(track :target radius
+  (key :at 0b :value 0.0)
+  (key :at 13bar :value 1.0 :ease hold))

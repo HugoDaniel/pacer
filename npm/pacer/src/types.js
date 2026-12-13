@@ -94,6 +94,14 @@ export {};
  */
 
 /**
+ * What a `(trigger …)` writes. `packet` — the four event lanes (phase,
+ * count, gate, beats-since) truncated to the target's arity — is the
+ * default. `age` writes one lane on a scalar target: the elapsed musical
+ * beats since the latest onset, bit-identical to the packet's fourth lane.
+ * @typedef {'packet' | 'age'} TriggerOutput
+ */
+
+/**
  * A track in score metadata.
  * @typedef {object} MetaTrack
  * @property {number} targetId
@@ -102,6 +110,9 @@ export {};
  * @property {number} registry
  * @property {number} ncomp
  * @property {'keys' | 'expr' | 'trigger' | 'pattern'} source Value source: keyframes, an expression, an event schedule, or a pattern.
+ * @property {TriggerOutput | null} output A trigger's `:output` — `'age'`
+ *   when the blob's `'TOUT'` section names the row, `'packet'` for every
+ *   other trigger (the default); null for every non-trigger source.
  * @property {Span} span
  * @property {ReadonlyArray<MetaKey>} keys Empty for expr, trigger, and pattern tracks.
  */
@@ -194,7 +205,7 @@ export {};
 
 /**
  * One conformance defect reported by `checkAudioTargetHost`
- * (`pacer/host-check`): a stable kebab-case code plus a human message.
+ * (`@mr_hugo/pacer/host-check`): a stable kebab-case code plus a human message.
  * An empty findings array means the host satisfies the AudioTargetHost
  * contract.
  * @typedef {object} HostFinding

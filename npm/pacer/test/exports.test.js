@@ -30,6 +30,7 @@ test('publishable: not private, ESM, ships the wasm + types + license', () => {
 });
 
 test('publishConfig publishes the scoped package publicly to npmjs', () => {
+  assert.equal(pkg.name, '@mr_hugo/pacer');
   assert.ok(pkg.publishConfig, 'has a publishConfig');
   assert.equal(pkg.publishConfig.access, 'public', 'scoped package publishes publicly');
   assert.equal(

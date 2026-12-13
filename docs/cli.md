@@ -95,6 +95,16 @@ pacer ir examples/starter.score.sjon … | jq '[.tracks[] | select(.expr) | .exp
 # ["(+ 0.5 (* sway-amt (sin (* (tau) bar))))"]
 ```
 
+A trigger track's `trigger` object carries `kind` (`"periodic"` or `"at"`),
+its schedule (`every`/`offset` or the `at` list), and `output` —
+`"packet"` (the default) or `"age"`. `output` is always present, spelled
+or defaulted, so a consumer never has to tell an absent key from the
+default:
+
+```sh
+pacer ir examples/starter.score.sjon … | jq '[.tracks[] | select(.trigger) | .trigger.output]'
+```
+
 ## `eval`
 
 Sample times are explicit, and there is no default — `eval` with neither form is
@@ -180,12 +190,21 @@ field (an array) is skipped, an unknown `type` is skipped — never guessed —
 and registry is 0. The file names a HOST registry and nothing else: target
 names are never mined out of the score text.
 
-The report says what landed and how big, read off the bytes that actually
-did:
+Use `--target-runtime 0.2.0` to check a pack for an older player. The
+default is `0.3.0`. These are the two supported version strings. For a
+0.2.0 target, each `:output age` trigger produces a located
+`pack_runtime_unsupported` diagnostic, exit 1 and `"pack":null`. The output
+file stays untouched. Use a matching 0.3.0 runtime or bind a four-component
+trigger and read its fourth lane. The flag checks the pack format only.
+Playback timing follows the installed runtime.
+
+The success report includes the PACB header's `required_features` mask.
+Bit 0 means pattern tracks and bit 1 means scalar trigger age.
 
 ```json
 "pack": {"out": "built/x.pacb", "bytes": 3700, "sections": 6,
-         "targets": {"host": 0, "declared": 2}, "pacm_bytes": 1784}
+         "targets": {"host": 0, "declared": 2}, "pacm_bytes": 1784,
+         "required_features": 0}
 ```
 
 Before the first report byte, the verb **self-checks**: it decodes its own

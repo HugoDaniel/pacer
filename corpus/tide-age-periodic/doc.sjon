@@ -1,0 +1,11 @@
+; A periodic age trigger with an offset, over a looping 8-bar transport.
+; `signal` fires at 1b, 3b, 5b… (the offset phases the schedule); `never`'s
+; first hit would be 64b, past the 32b loop, so it never fires at all and
+; only its idle writer is on the wire.
+(transport :bpm 120 :meter [4 4] :dur 8bar :end loop)
+(track :target signal
+  (key :at 0bar :value -1 :ease hold))
+(track :target never
+  (key :at 0bar :value -1 :ease hold))
+(trigger :target signal :every 2b :offset 1b :output age)
+(trigger :target never :every 1b :offset 64b :output age)

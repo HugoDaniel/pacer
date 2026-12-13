@@ -26,10 +26,15 @@ section_count × { id u32, off u32, len u32 }        ; off from buffer start
 
 * `magic` = `0x42434150` (`"PACB"` little-endian).
 * `version` = `1`. A breaking layout change bumps it.
-* `required_features`: bit0 = at least one `:pattern` track is present.
-  All other bits are reserved and MUST be zero; the decoder refuses
-  unknown set bits (`unsupported_features`). Bit0 is cross-checked
-  against the track table both directions (`non_canonical` on a lie).
+* `required_features`: bit0 = at least one `:pattern` track is present;
+  bit1 = the trigger-output extension — at least one `'TRAK'` trigger row
+  carries a non-default `:output` (`trig_output != 0`; 2026-12-12, plan 16
+  Tide). All other bits are reserved and MUST be zero; the decoder refuses
+  unknown set bits (`unsupported_features`) — which is how a runtime that
+  predates a capability rejects a pack it would misread AT THE HEADER,
+  before a record is read or a frame played. Bits 0 and 1 are each
+  cross-checked against the track table both directions
+  (`non_canonical` on a lie).
 * `section_count` ≤ 14 (the canonical table below); a directory naming
   more sections than exist kinds refuses.
 
@@ -74,6 +79,10 @@ never reorder, remove, or retag. The canonical order above is frozen.
 * `EmitName`: 0 beat / 1 bar / 2 phase / 3 bpm / 4 t — the enum order in
   `src/TrackTable.zig`.
 * `trig_kind`: 0 periodic / 1 explicit.
+* `trig_output` (a trigger row's `:output`): 0 packet / 1 age
+  (`TrackTable.TriggerOutput`). A byte above the last ordinal refuses
+  (`record_invalid`, located at the record's +16 byte). An `age` row is
+  scalar — compile's arity rule, re-proven at decode (`trigger_invalid`).
 * `Easing.Op`: u8, 22 variants (0..21) — `src/Easing.zig` is the
   authority; decode refuses any other byte (`ease_invalid`).
 * control `type`: 0 slider / 1 xy / 2 color (`TrackTable.ControlType`);
@@ -82,10 +91,14 @@ never reorder, remove, or retag. The canonical order above is frozen.
 
 Per-source reads: keys → `key_start/key_len` into `'KEYS'`; expr/pattern
 → `payload_off/len` into `'PAYL'`; periodic trigger → `trig_every > 0` +
-`trig_offset`; explicit trigger → `key_start/key_len` into `'TICK'`.
+`trig_offset`; explicit trigger → `key_start/key_len` into `'TICK'`. On
+ANY trigger row the `payload_off` word (+16) is `trig_output u8` over
+three zero pad bytes — the slot a trigger never spends on a payload, so
+a `packet` trigger still spells the all-zero word it always did.
 Every per-source unused field MUST be zero (`trig_every`/`trig_offset`
 zero for keys/expr/pattern; `payload_off/len` zero for keys and periodic
-triggers; `key_start/len` zero for expr/pattern).
+triggers, and the pad above `trig_output` zero on every trigger;
+`key_start/len` zero for expr/pattern).
 
 ## Canonical presence and defaults
 
@@ -162,6 +175,14 @@ Highlights, by area (the owning stage in `src/Pacb.zig` is exhaustive):
   `'STRS'`; min/max flag set ⇒ lanes finite (clear ⇒ zero); env-only
   controls use `target_id == 0xffff` with `ncomp ∈ 1..4` (no join entry
   exists to check them against); `type` ordinal ≤ 2.
+* **Trigger outputs** — `trig_output` ≤ the last known ordinal
+  (`record_invalid` at +16; a set pad byte above it at +17); `age` only
+  on a scalar row (`trigger_invalid` at +16); `required_features` bit1
+  iff a trigger row carries a non-default output (`non_canonical` both
+  directions — a CLEAR bit over an `age` row is exactly the pack a
+  pre-`:output` runtime would have accepted and played as a packet); and
+  the embedded `'PACM'`'s `'TOUT'` section must agree with every trigger
+  row (`meta_incoherent`).
 * **Payloads** — the structural-consumption rule below, plus per-payload
   and total caps.
 
@@ -266,6 +287,30 @@ term in `Abi.metaWorstCase` / the frozen copy in
 encoding. Decoders (Zig and JS) that predate the section skip it by
 TLV length; bound-checking only, never name re-validation.
 
+### The `'TOUT'` trigger-output section
+
+Appended to the `'PACM'` section stream after `'SNAM'` — the stream's
+tail (2026-12-12, plan 16 Tide). Id `"TOUT"` LE (`0x54554F54`); payload
+`[count u32]` then `count × 8 B { track u32, output u8, pad×3 }`: one
+record per trigger row whose `:output` is NOT the default `packet`,
+naming the row by its index in the track array, records strictly
+ascending in that order. An absent section — or no record for a row —
+reads as `packet`, so an editor reports a scalar-age trigger without
+re-parsing the source. The section is OMITTED when every trigger writes
+the packet: a blob without `:output age` stays byte-identical to its
+pre-`'TOUT'` encoding. Its static worst-case term (`Abi.metaWorstCase`
+and the frozen copy in `Pacb.pacmWorstCase`) is one count plus at most
+one record per table row — 8 + 4 + 256 × 8 = 2,060 B.
+
+Decode refuses (`meta_malformed` inside `'PACB'`): a repeat, a
+present-but-empty section, a count that does not account exactly for its
+records, the default `packet` or an unknown ordinal spelled as a record,
+a set pad byte, a row past the table or one that is not a trigger, and
+records out of order. Decoders (Zig and JS) that predate the section skip
+it by TLV length — an old reader then reports every trigger as a packet,
+which is why the RUNTIME is gated by `'PACB'`'s `required_features` bit1
+instead (below, *Versioning*).
+
 1. **Structural read of the whole blob** — magic/version, every record
    width, the post-controls TLV section stream walked to EXACT
    end-of-buffer, span pairs ordered (`end ≥ start`), transport domains
@@ -280,7 +325,11 @@ TLV length; bound-checking only, never name re-validation.
    `key_start/key_len` IS the `'TRAK'` fields; every other source's
    meta range is the constant `(0,0)` — `Abi.encodeMeta`'s own spelling
    for non-keys sources — and is never compared against a real `'TICK'`
-   slice, which `'TRAK'` carries for an explicit trigger.
+   slice, which `'TRAK'` carries for an explicit trigger. A trigger
+   row's `:output` is spelled twice — `'TRAK'`'s `trig_output` byte (the
+   operative one) and the `'TOUT'` section (an absent record =
+   `packet`) — and both must agree: the metadata a host reads may not
+   call a row a packet trigger the runtime evaluates as an age one.
    `pacm_fnv` (FNV-1a-64, in `'TRAN'`) is the fast reject and must
    agree with the full walk.
 
@@ -417,6 +466,12 @@ drop; a compile whose names exceed the wasm zone meets the
 pre-existing loud over-cap refusal (`prt_load` status 2), never a
 degraded name.
 
+**Resource envelope (2026-12-12, exact).** The `'TOUT'` term grows the
+static runtime zones by 2,060 B each: `META_CAP` 536,924 → 538,984 B and
+`PACB_CAP` 6,311,988 → 6,314,048 B; the rt wasm builds 189,304 →
+190,092 B. Again uncompressed build sizes, not a compressed production
+bill.
+
 ## Versioning
 
 `VERSION = 1`. Appending a section kind or a refusal code rides a minor
@@ -424,3 +479,22 @@ release; any change to the header, the directory contract, a record
 layout, or a section's own payload mints a fresh id or bumps `VERSION`
 — a breaking release (see `CLAUDE.md`'s wire-stability policy; the
 `'PACB'` row there is the cross-reference for this page).
+
+**A `required_features` bit is the capability gate for an optional
+encoding an older runtime would misread.** The rule, as `'PACB'` v1
+spells it for the trigger-output extension:
+
+* the producer sets the bit **iff** the pack uses the capability (bit1
+  iff a trigger row carries `:output age`) and the decoder cross-checks
+  that iff both ways (`non_canonical`) — the bit is never advisory;
+* a runtime that does not know a set bit refuses the WHOLE pack at the
+  header (`unsupported_features`; `prt_load` status 1, reason 2), before
+  any record is read, and the refusal is transactional — the previously
+  armed score stays live;
+* a pack that does not use the capability is **byte-identical** to its
+  pre-extension encoding, so every older runtime still loads it
+  unchanged.
+
+Hence: an `:output age` pack needs a pacer runtime newer than 0.2.0
+(0.2.0 and earlier refuse it, reason 2); every other pack loads on both.
+No `VERSION` bump, no new 4-CC: the extension rides a minor release.

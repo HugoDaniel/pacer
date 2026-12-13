@@ -1,0 +1,5 @@
+(transport :bpm 120 :meter [4 4] :dur 13bar :end hold)
+(tempo :at 4bar :bpm 166)
+(track :target jumpPacket
+  (key :at 0bar :value [0 -1 0 -1] :ease hold))
+(trigger :target jumpPacket :at [23b 31b 39b])

@@ -93,6 +93,8 @@ pub const usage_text =
     \\                              dump: name -> {"type", "elemCount"}.
     \\                              Arrays and unknown types are skipped; file
     \\                              order is the target_id space, registry 0.
+    \\  --target-runtime VERSION    Check pack compatibility with 0.2.0 or
+    \\                              0.3.0 (default). Age requires 0.3.0.
     \\  --out FILE.pacb             Where the 'PACB' bytes go. Default: the
     \\                              score path with .pacb; required when the
     \\                              score is stdin. Stdout stays JSON.
@@ -221,6 +223,18 @@ fn runCommand(gpa: Allocator, io: Io, cmd: Args.Command, out: *Writer, err: *Wri
             if (driver.result.table != null) {
                 var refused: std.ArrayList(pacer.Compile.Diagnostic) = .empty;
                 try pacer.PacbEncode.preflight(a, &driver.result, &refused);
+                if (cmd.pack.target_runtime == .v0_2) {
+                    const table = &driver.result.table.?;
+                    for (table.tracks, 0..) |track, i| {
+                        if (track.source == .trigger and track.trigger_output == .age) {
+                            try refused.append(a, .{
+                                .code = .pack_runtime_unsupported,
+                                .span = table.track_spans[i],
+                                .message = ":output age requires Pacer 0.3.0. Upgrade the 0.2.0 playback runtime or use a four-component trigger packet.",
+                            });
+                        }
+                    }
+                }
                 if (refused.items.len > 0) {
                     // `diagnostics` is a slice: rebuild it with the
                     // refusals appended. `ctx` aliases this same result,
@@ -777,4 +791,37 @@ test "pack: a real mid-write refusal leaves no temp and never touches the prior 
     // And the partial temp is GONE — no `<out>.tmp` litter behind a
     // refused mid-write. (RED until the write-failure arm cleans up.)
     try t.expectError(error.FileNotFound, std.Io.Dir.cwd().access(std.testing.io, tmp_out, .{}));
+}
+
+test "pack: a legacy target refuses age before replacing an existing packet" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const out = try std.fmt.allocPrintSentinel(t.allocator, ".zig-cache/tmp/{s}/test.pacb", .{tmp.sub_path}, 0);
+    defer t.allocator.free(out);
+    const age = try repoPath(t.allocator, "corpus/tide-age/doc.sjon");
+    defer t.allocator.free(age);
+    const phase = try repoPath(t.allocator, "corpus/tide-phase/doc.sjon");
+    defer t.allocator.free(phase);
+    var old = try invoke(&.{ "pacer", "pack", phase, "--target", "signal", "--out", out, "--target-runtime", "0.2.0" });
+    defer old.deinit();
+    try t.expectEqual(@as(u8, 0), old.code);
+    const before = try tmp.dir.readFileAlloc(t.io, "test.pacb", t.allocator, .limited(8 << 20));
+    defer t.allocator.free(before);
+
+    var refused = try invoke(&.{ "pacer", "pack", age, "--target", "signal", "--out", out, "--target-runtime", "0.2.0" });
+    defer refused.deinit();
+    try t.expectEqual(Exit.errors, refused.code);
+    var parsed = try std.json.parseFromSlice(std.json.Value, t.allocator, refused.out.written(), .{});
+    defer parsed.deinit();
+    const root = parsed.value.object;
+    try t.expect(root.get("pack").? == .null);
+    try t.expect(std.mem.indexOf(u8, refused.err.written(), @tagName(pacer.Compile.Code.pack_runtime_unsupported)) != null);
+    const after = try tmp.dir.readFileAlloc(t.io, "test.pacb", t.allocator, .limited(8 << 20));
+    defer t.allocator.free(after);
+    try t.expectEqualSlices(u8, before, after);
+
+    var current = try invoke(&.{ "pacer", "pack", age, "--target", "signal", "--out", out, "--target-runtime", "0.3.0" });
+    defer current.deinit();
+    try t.expectEqual(@as(u8, 0), current.code);
+    try t.expect(std.mem.indexOf(u8, current.out.written(), "\"required_features\":2") != null);
 }

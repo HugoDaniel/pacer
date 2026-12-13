@@ -1,0 +1,19 @@
+; Constant 120 bpm, 4/4: floor(seconds x 360360) is the tick, 180180 ticks
+; per beat. Every sample time is an f64 whose one mul+floor lands on an EXACT
+; tick.
+; The transport loops every 8bar (32b): at 16 s the folded tick is 0 again
+; and the offset alone is no hit.
+(target signal :registry 0 :ncomp 1)
+(target never :registry 0 :ncomp 1)
+(times
+  "0000000000000000" ; tick 0 — the offset alone is no hit: idle only on both
+  "3FDFFFF45C5D0BA2" ; 1b − 1 tick — still before the first hit
+  "3FE0000000000000" ; 1b — first hit: age 0
+  "3FF0000000000000" ; 2b — age 1
+  "3FF8000000000000" ; 3b — the next hit: age resets to 0
+  "3FF4000000000000" ; 2.5b — between hits: the last one was 1b, age 1.5
+  "402F800000000000" ; 31b + half a beat — age 0.5, near the loop end
+  "4030000000000000" ; 16 s — the loop wraps to tick 0: idle only, as at the start
+  "4021000000000000" ; 8.5 s — 17b after the wrap: age 0
+  "402F000000000000" ; 31b — age 0, a reverse seek
+)

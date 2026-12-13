@@ -56,6 +56,8 @@ surface for it — without ever pulling per-pixel work out of WGSL.
 | 13 | [sjon-union-arms](13-sjon-union-arms.md) — a disjoint union should report the arm, not the union | SJON (ask), pacer | 12 |
 | 14 | [cli](14-cli.md) — a native binary: score IR + eval-at-t as JSON, knobs as `--set` | pacer | — |
 | 15 | [release-0.1.0](15-release-0.1.0.md) — release preparation, gates, package checks and pre-publication review | pacer | pinned SJON / pngine inputs |
+| 16 | [Tide](tide/README.md) — scalar trigger age, packet parity and packed compatibility | pacer | SJON |
+| 17 | [release-0.3.0](17-release-0.3.0.md) — candidate checks, artifact digests and consumer handoff | pacer | Tide, tempo-map hold fix |
 
 Execution order, wave milestones, and the current "what's next" pointer are
 maintained in [00-strategy.md](00-strategy.md) — the "Depends on" column above only

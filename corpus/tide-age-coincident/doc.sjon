@@ -1,0 +1,11 @@
+; An explicit age trigger whose first three onsets (0b, 4b, 8b) land
+; exactly on a periodic packet trigger's grid (`:every 4b`), then parts from
+; it at 14b. While they coincide the packet's fourth component and the
+; scalar are the same word; after, they differ.
+(transport :bpm 120 :meter [4 4] :dur 16bar :end hold)
+(track :target jumpPacket
+  (key :at 0bar :value [0 -1 0 -1] :ease hold))
+(track :target signal
+  (key :at 0bar :value -1 :ease hold))
+(trigger :target jumpPacket :every 4b)
+(trigger :target signal :at [0b 4b 8b 14b] :output age)

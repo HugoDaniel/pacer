@@ -20,6 +20,7 @@
 //!   * every trigger source is periodic (`every` > 0) or an explicit
 //!     `at` slice of ≥ 1 tick, strictly ascending; scened-trigger ticks
 //!     are absolute (scene start folded in), like a scened track's keys;
+//!   * a trigger row with `trigger_output == .age` is scalar (`ncomp == 1`)
 //!   * `transport.dur`, when present, is > 0;
 //!   * control ids are unique and never shadow a reserved time-env name;
 //!   * every `Track.scene` is `NO_SCENE` or a valid index into `scenes`;
@@ -104,9 +105,11 @@ pub const Transport = struct {
     segments: []const TempoSegment = &.{},
     /// `map.secondsFromTick(dur)`, computed once at compile
     /// (`Eval.Evaluator.setBpm` keeps its own transport copy coherent);
-    /// null iff `dur` is null. The seconds-domain
-    /// wrap constant for MAPPED scores — the constant-score eval path
-    /// never reads it (tick wrap, bit-stable goldens).
+    /// null iff `dur` is null. The seconds-domain wrap constant for
+    /// MAPPED scores — the constant-score eval path never reads it (tick
+    /// wrap, bit-stable goldens). A mapped `:end hold` compares the clock
+    /// against it and lands on `dur` directly; it never converts it back
+    /// (see `EvalCore.evalSeconds`).
     loop_secs: ?f64 = null,
 };
 
@@ -135,6 +138,19 @@ pub const Trigger = union(enum) {
     /// tick order (scene start folded into each for a scened trigger).
     at: []const Tick,
 };
+
+/// Which lanes a `(trigger …)` row writes — the score's `:output`, made
+/// an explicit table field (never implied by arity or by a `Trigger`
+/// variant). `packet` is the legacy behavior and the default: the four
+/// event lanes `[phase, count, gate, beats-since]` truncated to the
+/// target's `ncomp`. `age` writes ONE lane, the packet's fourth — the
+/// elapsed musical beats since the latest onset — so an `age` row always
+/// has `ncomp == 1` (compile raises `target_arity_mismatch` on a wider
+/// target; the `'PACB'` decoder refuses the pairing). Inert on every
+/// non-trigger row, where it stays `packet`. The ordinals are the
+/// `'PACB'` `'TRAK'` `trig_output` byte and the `'PACM'` `'TOUT'` record
+/// value — append-only, never reorder.
+pub const TriggerOutput = enum(u8) { packet = 0, age = 1 };
 
 /// A track's value source — `(key …)` children XOR `:expr` XOR
 /// `:pattern` (enforced at compile with `track_source_conflict`), or a
@@ -174,6 +190,9 @@ pub const Track = struct {
     /// writes only while the playhead is inside `[start, start+dur)`) and
     /// its scene-local expr env.
     scene: u16,
+    /// A trigger row's `:output` (see `TriggerOutput`); `packet` on every
+    /// other row. An `age` row is scalar by construction (`ncomp == 1`).
+    trigger_output: TriggerOutput = .packet,
 };
 
 /// One `(scene …)` window on the transport tick grid. Child tracks were

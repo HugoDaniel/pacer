@@ -1,0 +1,5 @@
+; load fails in the compiler — times are never evaluated.
+(target tint :registry 0 :ncomp 3)
+(times
+  "0000000000000000" ; load fails
+)

@@ -1,9 +1,9 @@
 {
-  "pacer":{"version":"0.1.0","format":1},
+  "pacer":{"version":"0.3.0","format":1},
   "command":"pack",
   "source":{"path":"examples/starter.score.sjon","bytes":3385},
   "ok":true,
   "counts":{"errors":0,"warnings":0},
   "diagnostics":[],
-  "pack":{"out":".agent/control/tmp/starter-pack.pacb","bytes":14719,"sections":11,"targets":{"host":8,"declared":0},"pacm_bytes":7130}
+  "pack":{"out":".agent/control/tmp/starter-pack.pacb","bytes":14719,"sections":11,"targets":{"host":8,"declared":0},"pacm_bytes":7130,"required_features":1}
 }

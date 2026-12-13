@@ -1,0 +1,12 @@
+; The Tide conductor's clock (120 bpm to 16b, then 166 bpm; 180180 ticks
+; per beat). Every sample time is an f64 whose one mul+floor lands on an EXACT
+; tick.
+; Write order is preserved: idle, then age, then the later writer's phase.
+(target signal :registry 0 :ncomp 1)
+(times
+  "402965C87B5F9D4D" ; 29b — idle, then age 6
+  "402A1ED7A403A4E4" ; 30b − 1 tick — idle, then age 7
+  "402A1ED7E75346F1" ; 30b — the later writer fires: idle, age 7, then phase (it wins)
+  "4030ACB90F6BF3AA" ; 40b — idle, age 1, phase
+  "402965C87B5F9D4D" ; 29b AGAIN — a reverse seek: the later writer is gone again
+)

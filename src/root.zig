@@ -20,7 +20,7 @@ const std = @import("std");
 const sjon = @import("sjon");
 
 /// Package version. Mirrors `build.zig.zon`.
-pub const version = "0.1.0";
+pub const version = "0.3.0";
 
 /// The pacer score schema, preloaded once per host and borrowed by every
 /// compile — the outermost ring of the lifetime nesting.
@@ -243,6 +243,17 @@ test "Pacb: frozen record ordinals match their source definitions" {
         @as(u8, @intFromEnum(TrigTag.at)),
         Pacb.TRIG_EXPLICIT,
     );
+    // The trigger-output byte is the `TrackTable.TriggerOutput` ordinal
+    // itself (no copy) — pinned so a variant inserted before `age` can
+    // never silently renumber a pack already on disk.
+    try std.testing.expectEqual(
+        @as(u8, @intFromEnum(TrackTable.TriggerOutput.packet)),
+        Pacb.TRIG_OUTPUT_PACKET,
+    );
+    try std.testing.expectEqual(
+        @as(u8, @intFromEnum(TrackTable.TriggerOutput.age)),
+        Pacb.TRIG_OUTPUT_AGE,
+    );
     // 'EMIT' name ordinals decode straight into `TrackTable.EmitName`
     // (no copy); the wire order is the enum's own: beat=0 … t=4.
     try std.testing.expectEqual(@as(u8, 0), @intFromEnum(TrackTable.EmitName.beat));
@@ -373,6 +384,16 @@ fn pacmExpectSameView(want: *const Abi.MetaView, got: *const Pacm.MetaView) !voi
         try t_.expectEqual(w.?.value_span.end, g.?.value_span.end);
     }
 
+    // A trigger row's `:output`: the two views spell it through
+    // independent (frozen-copy) enums, so the ordinals are the comparison
+    // — and ABSENCE agrees too (both null over a blob with no `'TOUT'`).
+    for (0..want.track_count) |i| {
+        const w_out = want.triggerOutput(i);
+        const g_out = got.triggerOutput(i);
+        try t_.expectEqual(w_out != null, g_out != null);
+        if (w_out) |w_o| try t_.expectEqual(@intFromEnum(w_o), @intFromEnum(g_out.?));
+    }
+
     try t_.expectEqual(want.sceneCount(), got.sceneCount());
     for (0..want.sceneCount()) |i| {
         const w = want.scene(i);
@@ -413,6 +434,73 @@ fn pacmExpectSameView(want: *const Abi.MetaView, got: *const Pacm.MetaView) !voi
     for (0..want.easeRefCount()) |i| try t_.expectEqual(want.easeRef(i), got.easeRef(i));
 }
 
+test "Pacm: a :output age blob decodes field-for-field like Abi.decodeMeta, malformed 'TOUT' refuses in both" {
+    // Plan 16 (Tide): the trigger-output section through the SAME gate
+    // as the oracle blobs above, over the real producer's bytes — every
+    // other section present, `:output age` on a scened trigger and a
+    // top-level one — and then in lockstep on a tail broken one field
+    // at a time: both readers must refuse together, or the runtime and
+    // the compiler-side tooling would disagree about what loads.
+    const test_support = @import("test_support.zig");
+    const t_ = std.testing;
+    const source: [:0]const u8 =
+        \\(transport :bpm 120 :meter [4 4] :dur 8bar :end loop)
+        \\(tempo :at 8b :bpm 160)
+        \\(scene :name drop :at 2bar :dur 2bar
+        \\  (track :target circle-radius
+        \\    (key :at 0b :value 30)
+        \\    (key :at 4b :value 140 :ease (steps :n 8)))
+        \\  (trigger :target tint :every 1b)
+        \\  (trigger :target circle-radius :at [1b] :output age))
+        \\(trigger :target cutoff :every 2b :output age)
+        \\(trigger :target tint :at [1b 2b])
+    ;
+    var r = try Compile.compile(t_.allocator, test_support.schema(), source, &pacm_oracle_targets);
+    defer r.deinit();
+    try t_.expect(r.ok());
+    const blob = try t_.allocator.alloc(u8, Abi.metaEncodedLen(&r));
+    defer t_.allocator.free(blob);
+    _ = try Abi.encodeMeta(&r, blob);
+
+    // Producer bytes: the same view from both readers, mode per row.
+    {
+        const want = Abi.decodeMeta(blob) orelse return error.TestExpectedDecode;
+        const got = Pacm.decode(blob) orelse return error.TestExpectedDecode;
+        try pacmExpectSameView(&want, &got);
+        try t_.expectEqual(@as(usize, 2), got.toutCount());
+        try t_.expectEqual(@as(?Pacm.TriggerOutput, .age), got.triggerOutput(2));
+        try t_.expectEqual(@as(?Pacm.TriggerOutput, .age), got.triggerOutput(3));
+        try t_.expectEqual(@as(?Pacm.TriggerOutput, null), got.triggerOutput(1));
+        try t_.expectEqual(@as(?Pacm.TriggerOutput, null), got.triggerOutput(4));
+    }
+
+    // 'TOUT' is the stream's tail: [id][len][count = 2][2 → age][3 → age].
+    const tail = blob.len - (Abi.META_SECTION_HEADER_LEN + 4 + 2 * Abi.TOUT_REC_LEN);
+    try t_.expectEqual(Abi.TOUT_SECTION_ID, std.mem.readInt(u32, blob[tail..][0..4], .little));
+    const rec = tail + Abi.META_SECTION_HEADER_LEN + 4;
+    const mutations = [_]struct { at: usize, value: u8 }{
+        .{ .at = rec - 4, .value = 3 }, // a count over its records
+        .{ .at = rec + 4, .value = 0 }, // the default spelled as a record
+        .{ .at = rec + 4, .value = 2 }, // an ordinal past `age`
+        .{ .at = rec + 5, .value = 1 }, // a pad byte set
+        .{ .at = rec, .value = 0 }, // naming the keys row
+        .{ .at = rec + 8, .value = 2 }, // the second record repeating the first's row
+    };
+    const bad = try t_.allocator.dupe(u8, blob);
+    defer t_.allocator.free(bad);
+    for (mutations) |m| {
+        @memcpy(bad, blob);
+        bad[m.at] = m.value;
+        try t_.expectEqual(@as(?Abi.MetaView, null), Abi.decodeMeta(bad));
+        try t_.expectEqual(@as(?Pacm.MetaView, null), Pacm.decode(bad));
+    }
+    // …and cut anywhere inside the tail frame: both refuse together.
+    for (tail + 1..blob.len) |cut| {
+        try t_.expectEqual(@as(?Abi.MetaView, null), Abi.decodeMeta(blob[0..cut]));
+        try t_.expectEqual(@as(?Pacm.MetaView, null), Pacm.decode(blob[0..cut]));
+    }
+}
+
 test "Pacm: frozen wire constants match Abi's definitions" {
     const t_ = std.testing;
     try t_.expectEqual(Abi.META_MAGIC, Pacm.META_MAGIC);
@@ -431,6 +519,8 @@ test "Pacm: frozen wire constants match Abi's definitions" {
     try t_.expectEqual(Abi.META_EASE_OP_LEN, Pacm.META_EASE_OP_LEN);
     try t_.expectEqual(Abi.META_EASE_STAGE_LEN, Pacm.META_EASE_STAGE_LEN);
     try t_.expectEqual(Abi.META_EASE_PROGRAM_LEN, Pacm.META_EASE_PROGRAM_LEN);
+    try t_.expectEqual(Abi.TOUT_SECTION_ID, Pacm.TOUT_SECTION_ID);
+    try t_.expectEqual(Abi.TOUT_REC_LEN, Pacm.TOUT_REC_LEN);
 }
 
 test "Pacm: frozen ordinal families match their source enums" {
@@ -452,6 +542,21 @@ test "Pacm: frozen ordinal families match their source enums" {
     try t_.expectEqual(@as(usize, Easing.MAX_STAGES), Pacm.EASE_STAGE_COUNT);
     try t_.expectEqual(@as(usize, Easing.MAX_OPS), Pacm.EASE_OPS_PER_STAGE);
     try t_.expectEqual(Abi.SNAM_SECTION_ID, Pacm.SNAM_SECTION_ID);
+    // The trigger-output family: one frozen copy of the wire ordinals,
+    // and its ceiling the last variant — the byte a `'TOUT'` record may
+    // carry, which the std-only reader range-checks against.
+    try t_.expectEqual(
+        @typeInfo(TrackTable.TriggerOutput).@"enum".fields.len,
+        @typeInfo(Pacm.TriggerOutput).@"enum".fields.len,
+    );
+    inline for (
+        @typeInfo(TrackTable.TriggerOutput).@"enum".fields,
+        @typeInfo(Pacm.TriggerOutput).@"enum".fields,
+    ) |src, copy| try t_.expectEqual(src.value, copy.value);
+    try t_.expectEqual(
+        @intFromEnum(TrackTable.TriggerOutput.age),
+        Pacm.MAX_TRIGGER_OUTPUT,
+    );
 }
 
 test "Pacm: the frozen oracle blobs are the real producer's bytes" {

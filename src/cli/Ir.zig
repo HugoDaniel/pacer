@@ -153,11 +153,15 @@ fn writeTracks(w: *Writer, ctx: Envelope.Ctx, table: *const TrackTable) Writer.E
                 try Json.string(w, slice(ctx.source, tree.spanOf(node)));
             },
             .trigger => |trig| {
+                // `output` is always present — one shape. It is the row's
+                // `:output`, spelled or defaulted; a value the wire carries
+                // (`'TRAK'` + the `'PACM'` `'TOUT'` section), not the blob's
+                // lossy `source` byte.
                 try w.writeAll(",\"trigger\":");
                 switch (trig) {
                     .periodic => |p| try w.print(
-                        "{{\"kind\":\"periodic\",\"every\":{d},\"offset\":{d}}}",
-                        .{ p.every, p.offset },
+                        "{{\"kind\":\"periodic\",\"every\":{d},\"offset\":{d},\"output\":\"{s}\"}}",
+                        .{ p.every, p.offset, @tagName(track.trigger_output) },
                     ),
                     .at => |ticks| {
                         try w.writeAll("{\"kind\":\"at\",\"at\":[");
@@ -165,7 +169,7 @@ fn writeTracks(w: *Writer, ctx: Envelope.Ctx, table: *const TrackTable) Writer.E
                             if (k != 0) try w.writeByte(',');
                             try w.print("{d}", .{tick});
                         }
-                        try w.writeAll("]}");
+                        try w.print("],\"output\":\"{s}\"}}", .{@tagName(track.trigger_output)});
                     },
                 }
             },

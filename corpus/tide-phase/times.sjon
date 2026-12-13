@@ -1,0 +1,27 @@
+; harness. The Tide conductor (plans/tide/phase.sjon): 4/4, 180180 ticks
+; per beat, 120 bpm to 16b then 166 bpm (a tempo change at 4bar), :dur 13bar
+; with :end hold. `signal` (ncomp 1) is the scalar target: a legacy
+; trigger on it writes PHASE (component zero) only — the same sample times
+; as tide-packet, so the scalar phase can be compared lane-for-lane with
+; the packet's first component. Every sample time is an f64 whose one
+; mul+floor lands on an EXACT tick.
+(target signal :registry 0 :ncomp 1)
+(times
+  "0000000000000000" ; tick 0 — only the idle writer
+  "4024565C87B5F9D5" ; 22b — still before the first onset: only idle
+  "40250F6BB05A016C" ; 23b − 1 tick — one tick BEFORE onset 1
+  "40250F6BF3A9A379" ; 23b — onset 1, exact (gate 1, age 0)
+  "40250F6C36F94586" ; 23b + 1 tick — one tick AFTER onset 1
+  "40256BF3A9A3784A" ; 23.5b — mid-interval (phase 1/16 of the span, age 0.5)
+  "40251C19DEC7243F" ; 23b + 12345 ticks — off the beat grid
+  "402AD7E70FF74E87" ; 31b − 1 tick — before onset 2
+  "402AD7E75346F094" ; 31b — onset 2, exact
+  "402AD7E7969692A1" ; 31b + 1 tick — after onset 2
+  "4030503137CA4DD2" ; 39b − 1 tick — before the last onset
+  "4030503159721ED8" ; 39b — last onset, exact (no successor)
+  "403050317B19EFDF" ; 39b + 1 tick — the held tail begins aging
+  "4030ACB90F6BF3AA" ; 40b — held tail, age 1
+  "4032D7E75346F094" ; 46b — held tail, age 7
+  "4024565C87B5F9D5" ; 22b AGAIN after 46b — a reverse seek: only idle again
+  "403E000000000000" ; 30 s — well past :dur (52b): the hold clamps the playhead; the age freezes
+)

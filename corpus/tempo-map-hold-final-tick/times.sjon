@@ -1,0 +1,14 @@
+; The Tide conductor's clock (120 bpm to 16b, then 166 bpm; 180180 ticks
+; per beat). The in-range sample time is an f64 whose one mul+floor lands
+; on an EXACT tick. The final tick's own seconds (loop_secs) do not: the
+; seam alone converts them one tick short of 52b, so the hold lands on
+; :dur structurally instead of through that conversion.
+(target radius :registry 0)
+(target beat :registry 0)
+(target t :registry 0)
+(times
+  "40350315757A1C78" ; 52b − 1 tick — still short of the step: radius 0, beat 51.999996
+  "403503159721ED7E" ; 52b — exactly loop_secs: the key lands, the clock lanes read 52b
+  "403E000000000000" ; 30 s — well past :dur: the same frame, frozen on the final tick
+  "7FF8000000000000" ; NaN — out of range
+)

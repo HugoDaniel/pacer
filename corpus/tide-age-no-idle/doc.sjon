@@ -1,0 +1,9 @@
+; The Tide conductor's clock (plans/tide): 4/4, 180180 ticks per beat, 120
+; bpm to 16b then 166 bpm (a tempo change at 4bar), :dur 13bar with :end
+; hold. `signal` (ncomp 1) is the scalar target — and there is NO idle
+; writer: the age trigger is the score's only writer, so before the first
+; onset of a traversal the frame carries no write at all, the omission the
+; idle writer usually stands in for.
+(transport :bpm 120 :meter [4 4] :dur 13bar :end hold)
+(tempo :at 4bar :bpm 166)
+(trigger :target signal :at [23b 31b 39b] :output age)

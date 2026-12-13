@@ -1,0 +1,18 @@
+; tide-phase — the Tide conductor's LEGACY SCALAR (plans/tide/phase.sjon,
+; byte for byte below this header): a scalar target with an idle writer
+; (-1) and the same explicit trigger (23b 31b 39b). A legacy scalar
+; trigger writes PHASE — component zero of the packet — never the age,
+; and omits its write before the first onset. Targets ride the HOST
+; 'PACT' join only, so the pack-time join is the CLI's --target flag.
+; The committed tide-phase.pacb beside this file was packed by the 0.2.0
+; compiler, BEFORE `:output` existed: the frozen legacy-scalar anchor.
+; Regenerate with
+;   zig build run -- pack tools/testdata/pacb/tide-phase.score.sjon \
+;     --target signal:1 \
+;     --out tools/testdata/pacb/tide-phase.pacb
+
+(transport :bpm 120 :meter [4 4] :dur 13bar :end hold)
+(tempo :at 4bar :bpm 166)
+(track :target signal
+  (key :at 0bar :value -1 :ease hold))
+(trigger :target signal :at [23b 31b 39b])

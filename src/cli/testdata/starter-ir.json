@@ -1,5 +1,5 @@
 {
-  "pacer":{"version":"0.1.0","format":1},
+  "pacer":{"version":"0.3.0","format":1},
   "command":"ir",
   "source":{"path":"examples/starter.score.sjon","bytes":3385},
   "ok":true,
@@ -47,8 +47,8 @@
       {"at":2162160,"value":[140],"ease":6,"span":{"start":3045,"end":3087,"line":66,"col":5,"end_line":66,"end_col":47}},
       {"at":2882880,"value":[30],"ease":7,"span":{"start":3092,"end":3131,"line":67,"col":5,"end_line":67,"end_col":44}}
     ]},
-    {"index":7,"target_id":4,"target":"flash","registry":0,"ncomp":4,"scene":null,"source":"trigger","span":{"start":2538,"end":2571,"line":55,"col":1,"end_line":55,"end_col":34},"trigger":{"kind":"periodic","every":180180,"offset":0},"keys":[]},
-    {"index":8,"target_id":7,"target":"click","registry":1,"ncomp":4,"scene":null,"source":"trigger","span":{"start":2572,"end":2605,"line":56,"col":1,"end_line":56,"end_col":34},"trigger":{"kind":"periodic","every":180180,"offset":0},"keys":[]}
+    {"index":7,"target_id":4,"target":"flash","registry":0,"ncomp":4,"scene":null,"source":"trigger","span":{"start":2538,"end":2571,"line":55,"col":1,"end_line":55,"end_col":34},"trigger":{"kind":"periodic","every":180180,"offset":0,"output":"packet"},"keys":[]},
+    {"index":8,"target_id":7,"target":"click","registry":1,"ncomp":4,"scene":null,"source":"trigger","span":{"start":2572,"end":2605,"line":56,"col":1,"end_line":56,"end_col":34},"trigger":{"kind":"periodic","every":180180,"offset":0,"output":"packet"},"keys":[]}
   ],
   "controls":[
     {"index":0,"id":"sway-amt","type":"slider","ncomp":1,"target_id":null,"target":null,"registry":null,"value":[0.12],"min":[0],"max":[0.3],"value_span":{"start":1862,"end":1866,"line":41,"col":59,"end_line":41,"end_col":63}}

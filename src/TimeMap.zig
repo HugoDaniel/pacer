@@ -31,11 +31,14 @@
 //! constant code path VERBATIM — the degenerate pin that keeps every
 //! pre-map score bit-identical.
 //!
-//! Loop/hold end-behavior for MAPPED scores wraps in SECONDS first
-//! (`loopSeconds`/`holdSeconds` — IEEE `@mod`/`@min`, exact), then
-//! converts once; tick-wrapping would replay loop iteration 2 at the
-//! final segment's tempo. Constant-tempo scores keep the historical
-//! tick-domain wrap in `Eval` (bit-stable goldens).
+//! Loop end-behavior for MAPPED scores wraps in SECONDS first
+//! (`loopSeconds` — IEEE `@mod`, exact), then converts once;
+//! tick-wrapping would replay loop iteration 2 at the final segment's
+//! tempo. A mapped `:end hold` does NOT convert at its edge: a clock at
+//! or past `loop_secs` lands on `dur` itself (`EvalCore.evalSeconds`),
+//! because `secondsFromTick(dur)` fed back through the one mul+floor is
+//! no inverse — it can come back one tick short. Constant-tempo scores
+//! keep the historical tick-domain wrap in `Eval` (bit-stable goldens).
 //!
 //! No allocation; pure value math (the segment slice is caller-owned,
 //! compile-arena-backed). Overflow and non-finite input are errors
@@ -160,7 +163,11 @@ pub fn tickFromBars(self: *const TimeMap, bars: f64) Error!Tick {
 
 /// Inverse projection: display for hosts/debug UIs, and under a tempo
 /// map the `loop_secs = secondsFromTick(dur)` compile-time constant the
-/// seconds-domain wrap runs on. Inverts exactly on segment origins.
+/// seconds-domain wrap runs on. Inverts exactly on segment origins;
+/// elsewhere it is exact only where the rounding lands — it returns the
+/// nearest f64, so feeding it back through `tickFromSeconds` is not the
+/// identity on every tick (see the module header: the mapped hold lands
+/// on `dur` for that reason).
 pub fn secondsFromTick(self: *const TimeMap, t: Tick) f64 {
     if (self.segments.len <= 1)
         return @as(f64, @floatFromInt(t)) / self.ticks_per_second;
@@ -186,14 +193,6 @@ pub fn loopSeconds(seconds: f64, loop_secs: f64) f64 {
     std.debug.assert(std.math.isFinite(loop_secs));
     std.debug.assert(loop_secs > 0);
     return @mod(seconds, loop_secs);
-}
-
-/// Seconds-domain `:end hold` clamp for mapped scores (the `@min` twin
-/// of the tick-domain hold). NaN flows through like `loopSeconds`.
-pub fn holdSeconds(seconds: f64, loop_secs: f64) f64 {
-    std.debug.assert(std.math.isFinite(loop_secs));
-    std.debug.assert(loop_secs > 0);
-    return @min(seconds, loop_secs);
 }
 
 /// Last segment whose `start_sec` ≤ `seconds` (segment 0 extends
@@ -426,16 +425,25 @@ test "piecewise: loop wrap in seconds lands in the correct EARLY segment" {
     try t_.expectEqual(@as(f64, 2.5), TimeMap.loopSeconds(-0.5, loop_secs));
 }
 
-test "piecewise: hold clamps at loop_secs" {
-    var buf: [2]Segment = undefined;
-    const tm = twoSegmentMap(&buf);
-    const loop_secs = tm.secondsFromTick(1441440);
-    try t_.expectEqual(@as(f64, 3), TimeMap.holdSeconds(5.0, loop_secs));
-    try t_.expectEqual(@as(Tick, 1441440), try tm.tickFromSeconds(TimeMap.holdSeconds(5.0, loop_secs)));
-    // Below the edge nothing moves; negatives pass through (same as the
-    // tick-domain @min).
-    try t_.expectEqual(@as(f64, 2.5), TimeMap.holdSeconds(2.5, loop_secs));
-    try t_.expectEqual(@as(f64, -1.5), TimeMap.holdSeconds(-1.5, loop_secs));
+test "piecewise: loop_secs is no inverse of the seam — the mapped hold lands on dur itself" {
+    // `secondsFromTick(dur)` rounds to the nearest f64, and the one
+    // mul+floor back is NOT its inverse. The dyadic map above happens to
+    // round-trip — which is how a hold that converted `loop_secs` looked
+    // right. Tide's conductor (166 bpm from bar 4, :dur 13bar) does not:
+    // it comes back one tick SHORT, so a converted clamp could never
+    // reach the final tick. `EvalCore.evalSeconds` lands on `dur`
+    // structurally instead (pinned there by test and corpus).
+    var buf: [2]Segment = .{
+        .{ .start_tick = 0, .bpm = 120, .start_sec = undefined, .tps = undefined },
+        .{ .start_tick = 4 * Pattern.PPC, .bpm = 166, .start_sec = undefined, .tps = undefined },
+    };
+    const tm = TimeMap.init(120, 4).withSegments(&buf);
+    const dur = 13 * Pattern.PPC;
+    try t_.expectEqual(dur - 1, try tm.tickFromSeconds(tm.secondsFromTick(dur)));
+
+    var dy: [2]Segment = undefined;
+    const dyadic = twoSegmentMap(&dy);
+    try t_.expectEqual(@as(Tick, 1441440), try dyadic.tickFromSeconds(dyadic.secondsFromTick(1441440)));
 }
 
 test "piecewise: overflow and non-finite input still guard" {

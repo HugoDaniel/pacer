@@ -1,0 +1,10 @@
+; The Tide conductor (plans/tide/proposed.sjon): 4/4, 180180 ticks per beat,
+; 120 bpm to 16b then 166 bpm (a tempo change at 4bar), :dur 13bar with :end
+; hold. `signal` (ncomp 1) is the scalar target; the idle writer holds -1.
+; The explicit list is the conductor's shortened to [23b 31b]: nothing fires
+; at 39b, so the age keeps counting from 31b.
+(transport :bpm 120 :meter [4 4] :dur 13bar :end hold)
+(tempo :at 4bar :bpm 166)
+(track :target signal
+  (key :at 0bar :value -1 :ease hold))
+(trigger :target signal :at [23b 31b] :output age)

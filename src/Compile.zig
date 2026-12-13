@@ -223,6 +223,8 @@ pub const Code = enum(u16) {
     /// entry count. The measured amount rides the message; packing
     /// refuses loudly, never emits a truncated subset.
     pack_cap_exceeded,
+    /// The explicitly requested playback runtime lacks a required pack feature.
+    pack_runtime_unsupported,
 };
 
 comptime {
@@ -230,11 +232,12 @@ comptime {
     // accidental insertion breaks the build, not the goldens.
     std.debug.assert(@intFromEnum(Code.unknown_target) == 0);
     std.debug.assert(@intFromEnum(Code.tempo_map_invalid) == 30);
-    // The three pack codes are appended AFTER the frozen 0..30 span
-    // (T3.2) — the tail pin holds the count at exactly 34 variants.
+    // The first three pack codes are appended AFTER the frozen 0..30 span
+    // (T3.2). New pack diagnostics follow them.
     std.debug.assert(@intFromEnum(Code.pack_user_expr_unsupported) == 31);
     std.debug.assert(@intFromEnum(Code.pack_patterns_unsupported) == 32);
     std.debug.assert(@intFromEnum(Code.pack_cap_exceeded) == 33);
+    std.debug.assert(@intFromEnum(Code.pack_runtime_unsupported) == 34);
 }
 
 /// One pacer load diagnostic. `span` indexes the score source — the same
@@ -1070,7 +1073,9 @@ const Builder = struct {
     /// into the schedule — added to each `:at` position and to the periodic
     /// `:offset` with a checked add (overflow → `tick_overflow`) — so a
     /// scened trigger's ticks are absolute, exactly like a scened track's
-    /// keys. `scene_index` is recorded on the row. Every per-trigger defect
+    /// keys. `scene_index` is recorded on the row, and so is the form's
+    /// `:output` (`TrackTable.TriggerOutput`, default `packet`) — `age`
+    /// demands a scalar target. Every per-trigger defect
     /// emits at its span and returns (skip this trigger; the diag gate
     /// nulls the table). The caller checks the track cap first — it depends
     /// on the running row count.
@@ -1141,12 +1146,28 @@ const Builder = struct {
             break :blk .{ .at = at };
         };
 
+        // `:output` picks the lanes the row writes. The member set is the
+        // manifest's, so an unknown mode never reaches here; the default
+        // (`packet`) is read back through the overlay like every other
+        // one. `age` writes the packet's fourth lane ALONE, so it has no
+        // lanes to offer a wider target — a scalar-only rule, enforced
+        // here with a span on the `:output` value (a defaulted key has no
+        // author node, hence the form's span as the fallback anchor).
+        const output_node = kvNode(tree, children, "output");
+        const output: TrackTable.TriggerOutput =
+            std.meta.stringToEnum(TrackTable.TriggerOutput, self.effSymbol(idx, "output").?).?;
+        if (output == .age and target.ncomp != 1) {
+            try self.emit(.target_arity_mismatch, if (output_node) |on| tree.spanOf(on) else tree.spanOf(idx), "`:output age` writes one lane (beats since the latest onset); target `{s}` has {d} component(s)", .{ target_name, target.ncomp });
+            return;
+        }
+
         try self.appendRow(.{
             .target_id = target.id,
             .registry = target.registry,
             .ncomp = target.ncomp,
             .source = .{ .trigger = schedule },
             .scene = scene_index,
+            .trigger_output = output,
         }, tree.spanOf(idx));
     }
 
@@ -3261,6 +3282,139 @@ test "compile triggers: a trigger past MAX_TRACKS → track_cap_exceeded" {
     try t.expect(r.findDiag(.track_cap_exceeded) != null);
 }
 
+// --- triggers: `:output` — the scalar age projection (plan 16, Tide) ----
+
+test "compile triggers: `:output age` on a scalar target compiles clean" {
+    // The explicit spelling IS the feature: the same trigger on the same
+    // scalar target, with only the chosen output differing from the
+    // legacy phase spelling — which must keep compiling untouched beside it.
+    const age: [:0]const u8 =
+        \\(transport :bpm 120 :meter [4 4])
+        \\(trigger :target circle-radius :at [23b 31b 39b] :output age)
+    ;
+    var r = try compile(t.allocator, test_support.schema(), age, &test_targets);
+    defer r.deinit();
+    for (r.validated.result.diagnostics) |d| std.debug.print("unexpected: {s} {s}\n", .{ @tagName(d.code), d.message });
+    for (r.diagnostics) |d| std.debug.print("unexpected: {s} {s}\n", .{ @tagName(d.code), d.message });
+    try t.expect(r.ok());
+
+    const legacy: [:0]const u8 =
+        \\(transport :bpm 120 :meter [4 4])
+        \\(trigger :target circle-radius :at [23b 31b 39b])
+    ;
+    var l = try compile(t.allocator, test_support.schema(), legacy, &test_targets);
+    defer l.deinit();
+    try t.expect(l.ok());
+}
+
+test "compile triggers: `:output` is the row's explicit output — spelled or defaulted, every schedule kind" {
+    var r = try compile(t.allocator, test_support.schema(),
+        \\(transport :bpm 120 :meter [4 4])
+        \\(trigger :target circle-radius :at [23b 31b 39b] :output age)
+        \\(trigger :target cutoff :every 2b :output age)
+        \\(trigger :target tint :at [4b 8b] :output packet)
+        \\(trigger :target tint :every 1b)
+        \\(scene :name drop :at 160b :dur 60b
+        \\  (trigger :target circle-radius :every 2b :offset 1b :output age)
+        \\  (trigger :target cutoff :at [0b 4b]))
+    , &test_targets);
+    defer r.deinit();
+    for (r.diagnostics) |d| std.debug.print("unexpected: {s} {s}\n", .{ @tagName(d.code), d.message });
+    for (r.validated.result.diagnostics) |d| std.debug.print("unexpected: {s} {s}\n", .{ @tagName(d.code), d.message });
+    try t.expect(r.ok());
+    const table = r.table.?;
+    try t.expectEqual(@as(usize, 6), table.tracks.len);
+
+    // The choice is a field on the row — never implied by arity, by the
+    // schedule kind, or by a `Trigger` variant. (Row order is BUILD order:
+    // top-level tracks, then each scene's rows, then the top-level
+    // triggers — so the two scened triggers lead here.)
+    try t.expectEqual(TrackTable.TriggerOutput.age, table.tracks[0].trigger_output);
+    try t.expectEqual(TrackTable.TriggerOutput.packet, table.tracks[1].trigger_output);
+    try t.expectEqual(TrackTable.TriggerOutput.age, table.tracks[2].trigger_output);
+    try t.expectEqual(TrackTable.TriggerOutput.age, table.tracks[3].trigger_output);
+    try t.expectEqual(TrackTable.TriggerOutput.packet, table.tracks[4].trigger_output);
+    // Omitted = the manifest's default, spelled `packet`.
+    try t.expectEqual(TrackTable.TriggerOutput.packet, table.tracks[5].trigger_output);
+
+    // The schedule itself is untouched by the output choice.
+    try t.expect(table.tracks[2].source == .trigger);
+    try t.expectEqual(@as(i64, 23 * 180180), table.tracks[2].source.trigger.at[0]);
+    try t.expectEqual(@as(i64, 2 * 180180), table.tracks[3].source.trigger.periodic.every);
+    try t.expectEqual(@as(i64, 161 * 180180), table.tracks[0].source.trigger.periodic.offset);
+}
+
+test "compile triggers: `:output age` needs a scalar target — a wider one is target_arity_mismatch on the value" {
+    // `age` writes ONE lane, so there is nothing to offer components 2..n.
+    // `tint` is ncomp 3 here; both schedule kinds are refused the same way,
+    // and the span slices the offending `age` — the node a fix edits.
+    const explicit: [:0]const u8 =
+        \\(transport :bpm 120 :meter [4 4])
+        \\(trigger :target tint :at [23b 31b] :output age)
+    ;
+    const periodic: [:0]const u8 =
+        \\(transport :bpm 120 :meter [4 4])
+        \\(trigger :target tint :every 2b :output age)
+    ;
+    inline for (.{ explicit, periodic }) |source| {
+        var r = try compile(t.allocator, test_support.schema(), source, &test_targets);
+        defer r.deinit();
+        try t.expect(!r.ok());
+        try t.expect(r.table == null); // no row, no half-compiled table
+        const d = r.findDiag(.target_arity_mismatch).?;
+        try t.expectEqualStrings("age", source[d.span.start..d.span.end]);
+        // The only diagnostic: the schedule is sound, the pairing is not.
+        try t.expectEqual(@as(usize, 1), r.diagnostics.len);
+    }
+    // Every legacy arity stays legal for the packet, defaulted or spelled:
+    // the arity-one rule is `age`'s alone. (One target per arity 1..4.)
+    const arities = [_]Target{
+        .{ .name = "one", .ncomp = 1 },
+        .{ .name = "two", .ncomp = 2 },
+        .{ .name = "three", .ncomp = 3 },
+        .{ .name = "four", .ncomp = 4 },
+    };
+    for (arities) |tg| {
+        inline for (.{ "", " :output packet" }) |suffix| {
+            const source = try std.fmt.allocPrintSentinel(t.allocator, "(transport :bpm 120)\n(trigger :target {s} :every 2b{s})", .{ tg.name, suffix }, 0);
+            defer t.allocator.free(source);
+            var r = try compile(t.allocator, test_support.schema(), source, &arities);
+            defer r.deinit();
+            for (r.diagnostics) |d| std.debug.print("unexpected: {s} {s}\n", .{ @tagName(d.code), d.message });
+            try t.expect(r.ok());
+            try t.expectEqual(tg.ncomp, r.table.?.tracks[0].ncomp);
+            try t.expectEqual(TrackTable.TriggerOutput.packet, r.table.?.tracks[0].trigger_output);
+        }
+    }
+}
+
+test "compile triggers: an unknown or malformed :output is a located schema diagnostic, never a table" {
+    // The VALUE's shape and membership are the manifest's (a member-set
+    // symbol), so each defect is an SJON diagnostic with a span on the
+    // offending bytes — and `compile` never walks a refused table.
+    const Case = struct { source: [:0]const u8, code: Ast.Diagnostic.Code, text: []const u8 };
+    const cases = [_]Case{
+        .{ .source = "(transport :bpm 120)\n(trigger :target circle-radius :every 2b :output foo)", .code = .not_member, .text = "foo" },
+        .{ .source = "(transport :bpm 120)\n(trigger :target circle-radius :every 2b :output 1)", .code = .wrong_underlying, .text = "1" },
+        .{ .source = "(transport :bpm 120)\n(trigger :target circle-radius :every 2b :output [age])", .code = .wrong_underlying, .text = "[age]" },
+        .{ .source = "(transport :bpm 120)\n(trigger :target circle-radius :every 2b :output \"age\")", .code = .wrong_underlying, .text = "\"age\"" },
+        .{ .source = "(transport :bpm 120)\n(trigger :target circle-radius :every 2b :output packet :output age)", .code = .duplicate_key, .text = ":output" },
+        .{ .source = "(transport :bpm 120)\n(trigger :target circle-radius :every 2b :output)", .code = .positional_not_allowed, .text = ":output" },
+    };
+    for (cases) |c| {
+        var r = try compile(t.allocator, test_support.schema(), c.source, &test_targets);
+        defer r.deinit();
+        try t.expect(!r.ok());
+        try t.expect(r.table == null);
+        const d = r.validated.findDiag(c.code) orelse {
+            std.debug.print("no {s} diagnostic for: {s}\n", .{ @tagName(c.code), c.source });
+            for (r.validated.result.diagnostics) |other| std.debug.print("  got: {s} {s}\n", .{ @tagName(other.code), other.message });
+            return error.TestUnexpectedResult;
+        };
+        try t.expectEqualStrings(c.text, c.source[d.span.start..d.span.end]);
+    }
+}
+
 test "compile never panics on stray top-level atoms (fuzz regression)" {
     // A parseable document whose data forest holds a NON-form node (a
     // bare atom or vector) must degrade to a diagnostic, never trap:
@@ -3507,6 +3661,7 @@ const declared_defaults = [_]struct { form: []const u8, key: []const u8 }{
     .{ .form = "steps", .key = "jump" },
     .{ .form = "spring", .key = "periods" },
     .{ .form = "key", .key = "ease" },
+    .{ .form = "trigger", .key = "output" },
 };
 
 test "defaults: every one is declared in the manifest, not only in prose" {
@@ -3584,4 +3739,16 @@ test "defaults: the omitted-key table matches what the manifest declares" {
     const ease = schemaKey("key", "ease").?.default.?;
     try t.expectEqual(@as(u16, 0), table.keys[0].ease_ref);
     try t.expectEqual(Easing.op_names.get(ease.symbol).?, table.programs[0].stages[0].ops[0].code);
+
+    // (trigger :output packet) — the same read-back on a trigger row that
+    // omits the key: its explicit table field IS the manifest's default.
+    var with_trigger = try compile(t.allocator, test_support.schema(),
+        \\(transport :bpm 120)
+        \\(trigger :target circle-radius :every 4b)
+    , &test_targets);
+    defer with_trigger.deinit();
+    for (with_trigger.diagnostics) |d| std.debug.print("unexpected: {s} {s}\n", .{ @tagName(d.code), d.message });
+    try t.expect(with_trigger.ok());
+    const output = schemaKey("trigger", "output").?.default.?;
+    try t.expectEqualStrings(output.symbol, @tagName(with_trigger.table.?.tracks[0].trigger_output));
 }

@@ -1,0 +1,19 @@
+; The Tide conductor's clock (120 bpm to 16b, then 166 bpm; 180180 ticks
+; per beat). Every sample time is an f64 whose one mul+floor lands on an EXACT
+; tick.
+; Both lists shifted to [25b 33b 41b]: at 24b the folded age is -1 (idle
+; only), at 26b it is 1.
+(target jumpPacket :registry 0 :ncomp 4)
+(target signal :registry 0 :ncomp 1)
+(times
+  "4025C87B5F9D4D1C" ; 24b — before the shifted first onset: idle only (age -1)
+  "4026818A884154B3" ; 25b − 1 tick
+  "4026818ACB90F6C0" ; 25b — onset 1 (age 0)
+  "4026818B0EE098CD" ; 25b + 1 tick
+  "40273A9A3784A063" ; 26b — age 1
+  "402B90F6BF3A9A38" ; 32b — age 7
+  "402C4A062B2E43DB" ; 33b — onset 2 (age 0)
+  "40310940C565C87C" ; 41b — onset 3 (age 0)
+  "403165C87B5F9D4D" ; 42b — age 1
+  "4025C87B5F9D4D1C" ; 24b AGAIN — a reverse seek: idle only
+)

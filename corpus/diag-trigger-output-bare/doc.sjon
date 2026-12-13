@@ -1,0 +1,5 @@
+; `:output` with no value is a bare keyword, not a keyword pair — the
+; same positional refusal every other trigger key gets.
+(transport :bpm 120)
+
+(trigger :target radius :at [4b 8b] :output)

@@ -1,0 +1,35 @@
+; The Tide conductor's clock (120 bpm to 16b, then 166 bpm; 180180 ticks
+; per beat). Every sample time is an f64 whose one mul+floor lands on an EXACT
+; tick.
+; The Tide conductor's explicit mode (plans/tide/proposed.sjon, the score
+; byte for byte): the same scalar target, idle writer and explicit trigger
+; as tide-phase, with the trigger's output chosen as `:output age`. The
+; scalar reads elapsed musical beats since the latest onset — the fourth
+; component of tide-packet's four-lane trigger — and the write is omitted
+; before the first onset of a traversal.
+; 
+; The sample times are tide-phase's (one tick before / on / after each
+; onset, an off-grid hit, the hold tail, a reverse seek) plus a forward
+; seek and a repeated evaluation.
+(target signal :registry 0 :ncomp 1)
+(times
+  "0000000000000000" ; tick 0 — only the idle writer
+  "4024565C87B5F9D5" ; 22b — before the first onset: only idle
+  "40250F6BB05A016C" ; 23b − 1 tick — one tick BEFORE onset 1
+  "40250F6BF3A9A379" ; 23b — onset 1, exact (age 0)
+  "40250F6C36F94586" ; 23b + 1 tick — one tick AFTER onset 1
+  "40256BF3A9A3784A" ; 23.5b — mid-interval (age 0.5)
+  "40251C19DEC7243F" ; 23b + 12345 ticks — off the beat grid
+  "402AD7E70FF74E87" ; 31b − 1 tick — before onset 2
+  "402AD7E75346F094" ; 31b — onset 2, exact (age resets to 0)
+  "402AD7E7969692A1" ; 31b + 1 tick — after onset 2
+  "4030503137CA4DD2" ; 39b − 1 tick — before the last onset
+  "4030503159721ED8" ; 39b — last onset, exact (no successor)
+  "403050317B19EFDF" ; 39b + 1 tick — aging again
+  "4030ACB90F6BF3AA" ; 40b — age 1
+  "4032D7E75346F094" ; 46b — age 7
+  "4024565C87B5F9D5" ; 22b AGAIN after 46b — a reverse seek: only idle again
+  "40273A9A3784A063" ; 26b — a forward seek past a wake: age 3
+  "403E000000000000" ; 30 s — well past :dur (52b): the hold clamps the playhead; the age freezes
+  "402AD7E75346F094" ; 31b AGAIN, last — repeated evaluation
+)

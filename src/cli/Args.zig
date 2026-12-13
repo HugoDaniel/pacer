@@ -75,6 +75,7 @@ pub const EvalOpts = struct {
 pub const PackOpts = struct {
     out: []const u8,
     targets_json: ?[]const u8 = null,
+    target_runtime: enum { v0_2, v0_3 } = .v0_3,
 };
 
 pub const Command = struct {
@@ -123,24 +124,39 @@ pub fn parse(a: Allocator, argv: []const [:0]const u8) Action {
     var i: usize = 2;
     var explicit_out: ?[]const u8 = null;
     var targets_json: ?[]const u8 = null;
+    var runtime_seen = false;
     while (i < argv.len) : (i += 1) {
         const arg = argv[i];
         if (eq(arg, "--target")) {
             i += 1;
             if (i >= argv.len) return .{ .usage = "--target requires a value" };
-            const tg = parseTarget(argv[i]) catch |e| return .{ .usage = switch (e) {
-                error.BadTarget => say(a, "bad --target `{s}` (expected NAME[:ncomp[:registry]], ncomp 1..4)", .{argv[i]}, "bad --target"),
-                // The message does not quote the name: at this size it
-                // IS the noise. The cap is the 'PACT' name_len u16
-                // field the registry wire carries.
-                error.NameTooLong => say(a, "a --target name longer than 65535 bytes cannot ride the 'PACT' registry wire", .{}, "--target name too long"),
-            } };
+            const tg = parseTarget(argv[i]) catch |e| return .{
+                .usage = switch (e) {
+                    error.BadTarget => say(a, "bad --target `{s}` (expected NAME[:ncomp[:registry]], ncomp 1..4)", .{argv[i]}, "bad --target"),
+                    // The message does not quote the name: at this size it
+                    // IS the noise. The cap is the 'PACT' name_len u16
+                    // field the registry wire carries.
+                    error.NameTooLong => say(a, "a --target name longer than 65535 bytes cannot ride the 'PACT' registry wire", .{}, "--target name too long"),
+                },
+            };
             // `Compile.compile` ASSERTS this bound; refuse before it fires.
             if (targets.items.len == pacer.Compile.MAX_TARGETS)
                 return .{ .usage = say(a, "too many --target flags (max {d})", .{pacer.Compile.MAX_TARGETS}, "too many --target flags") };
             targets.append(a, tg) catch return .{ .usage = oom };
         } else if (eq(arg, "--json")) {
             out.json = true;
+        } else if (eq(arg, "--target-runtime")) {
+            if (verb != .pack) return .{ .usage = "--target-runtime is only valid for pack" };
+            if (runtime_seen) return .{ .usage = "--target-runtime may be specified only once" };
+            runtime_seen = true;
+            i += 1;
+            if (i >= argv.len) return .{ .usage = "--target-runtime requires a version" };
+            out.pack.target_runtime = if (eq(argv[i], "0.2.0"))
+                .v0_2
+            else if (eq(argv[i], "0.3.0"))
+                .v0_3
+            else
+                return .{ .usage = "--target-runtime must be 0.2.0 or 0.3.0" };
         } else if (eq(arg, "--out") or eq(arg, "--targets-json")) {
             // Pack-only, the mirror of the eval-only flags below.
             if (verb != .pack)
@@ -206,6 +222,7 @@ pub fn parse(a: Allocator, argv: []const [:0]const u8) Action {
         if (explicit_out == null and path.?.len == 1 and path.?[0] == '-')
             return .{ .usage = say(a, "a stdin score has no path to derive an output from — pass --out FILE.pacb", .{}, "pack from stdin requires --out") };
         out.pack = .{
+            .target_runtime = out.pack.target_runtime,
             .out = explicit_out orelse deriveOutPath(a, path.?) catch return .{ .usage = oom },
             .targets_json = targets_json,
         };
@@ -646,4 +663,14 @@ test "parse: more targets than Compile.MAX_TARGETS is a usage error, not an asse
     try argv.appendSlice(a, &.{ "pacer", "check", "a.sjon" });
     for (0..pacer.Compile.MAX_TARGETS + 1) |_| try argv.appendSlice(a, &.{ "--target", "t" });
     _ = try usageMessage(a, argv.items);
+}
+
+test "parse: target runtime requires one supported pack version" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    _ = try usageMessage(a, &.{ "pacer", "check", "score", "--target-runtime", "0.2.0" });
+    _ = try usageMessage(a, &.{ "pacer", "pack", "score", "--target-runtime" });
+    _ = try usageMessage(a, &.{ "pacer", "pack", "score", "--target-runtime", "9.0.0" });
+    _ = try usageMessage(a, &.{ "pacer", "pack", "score", "--target-runtime", "0.2.0", "--target-runtime", "0.3.0" });
 }

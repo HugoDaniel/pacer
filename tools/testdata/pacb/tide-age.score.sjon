@@ -1,0 +1,20 @@
+; tide-age — the Tide conductor's SCALAR AGE (plans/tide/proposed.sjon,
+; byte for byte below this header): the same scalar target, idle writer
+; and explicit trigger as tide-phase, with the trigger's output chosen
+; explicitly as `:output age`. The scalar reads elapsed musical beats
+; since the latest onset — bit-identical to the fourth component of
+; tide-packet's four-lane trigger on every active tick — and the write
+; is still omitted before the first onset. Targets ride the HOST 'PACT'
+; join only, so the pack-time join is the CLI's --target flag. A pack of
+; this score sets 'PACB' required_features bit1: a runtime that
+; predates `:output` refuses it (unsupported_features) before playing.
+; Regenerate with
+;   zig build run -- pack tools/testdata/pacb/tide-age.score.sjon \
+;     --target signal:1 \
+;     --out tools/testdata/pacb/tide-age.pacb
+
+(transport :bpm 120 :meter [4 4] :dur 13bar :end hold)
+(tempo :at 4bar :bpm 166)
+(track :target signal
+  (key :at 0bar :value -1 :ease hold))
+(trigger :target signal :at [23b 31b 39b] :output age)

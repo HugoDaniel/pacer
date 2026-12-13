@@ -18,11 +18,25 @@ engine's param registry (registry 1).
 
 ## Release status
 
-**0.1.0** is the first public release. The npm package ships the JS glue, its
-generated `.d.ts` declarations, and both `pacer.wasm` and `pacer-rt.wasm`; it
-does **not** install the native `pacer` CLI. Build that from source with
-`zig build cli`. Install commands, the shipped API surface and known
-limitations are in [`CHANGELOG.md`](./CHANGELOG.md).
+**0.3.0** adds scalar trigger age and fixes the final tick of a held score
+with tempo changes. See the [release notes](./CHANGELOG.md). The npm package
+ships the JS glue, generated declarations, `pacer.wasm` and `pacer-rt.wasm`.
+Build the native CLI separately with `zig build cli`.
+
+### Trigger age
+
+```sjon
+(transport :bpm 120 :meter [4 4] :dur 13bar :end hold)
+(tempo :at 4bar :bpm 166)
+(track :target jumpAge (key :at 0b :value -1 :ease hold))
+(trigger :target jumpAge :at [23b 31b 39b] :output age)
+```
+
+Bind `jumpAge` to a scalar. The track sets the idle value before the first
+onset. The trigger writes elapsed beats from the latest onset, including
+after the last one. At 40b the final write is 1. Omitting `:output` preserves
+packet behavior, which sends phase to a scalar. Age-enabled packs require
+a 0.3.0 or newer player. See [pack compatibility](docs/cli.md#pack).
 
 The score language (all of it validated with spans by the embedded schema —
 and documented, form by form, in
@@ -59,13 +73,12 @@ registries at all.
 
 ## Quickstart
 
-pacer builds next to a sibling **SJON** checkout at **1.5.0 or newer**
-(consumed by path for this release, like pngine). The 0.1.0 release inputs
-pin SJON `v1.5.0`, revision `97e12f39d9e63d028aa9b124660cc4cfed4cc726`:
+Pacer resolves the sibling **SJON** checkout by path. To reproduce the
+0.3.0 build, use SJON 1.8.0 at the revision below.
 
 ```sh
 git clone https://git.hugodaniel.com/hugo/SJON.git ../SJON
-git -C ../SJON checkout 97e12f39d9e63d028aa9b124660cc4cfed4cc726
+git -C ../SJON checkout 523cc36800f97bb949fa22cc1fc03ca771ae5ae7
 
 # Zig 0.16.0, Node >= 20, npm >= 10
 zig build verify   # Zig tests + native golden corpus + node/wasm parity walk
@@ -147,8 +160,7 @@ the shipped score language. The runtime-only production export closed on
 2026-10-23 with explicit QA qualifiers: real Safari, real tab-hide behaviour
 and PCM content were not verified (see
 [`plans/binary/06-production-delivery.md`](./plans/binary/06-production-delivery.md)).
-Prebuilt native CLI downloads are not part of 0.1.0; the documented path is a
-source build.
+The npm runtime package ships separately from the native CLI.
 
 ## License
 

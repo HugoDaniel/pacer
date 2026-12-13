@@ -1,0 +1,5 @@
+; `:output` is a member-set key (`packet` / `age`). An unknown member is
+; a source=sjon diagnostic located on the member.
+(transport :bpm 120)
+
+(trigger :target radius :at [4b 8b] :output envelope)

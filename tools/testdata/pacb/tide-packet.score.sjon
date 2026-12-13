@@ -1,0 +1,18 @@
+; tide-packet — the Tide conductor's LEGACY PACKET (plans/tide/packet.sjon,
+; byte for byte below this header): a four-lane target whose idle writer
+; establishes [0 -1 0 -1] every sample and whose explicit trigger
+; (23b 31b 39b) overrides it from the first onset on. Targets ride the
+; HOST 'PACT' join only (no in-source declarations), so the pack-time
+; join is the CLI's --target flag. The committed tide-packet.pacb beside
+; this file was packed by the 0.2.0 compiler, BEFORE `:output` existed:
+; it is the frozen legacy-pack anchor (a newer compiler must re-pack it
+; byte-identical, a newer runtime must load it). Regenerate with
+;   zig build run -- pack tools/testdata/pacb/tide-packet.score.sjon \
+;     --target jumpPacket:4 \
+;     --out tools/testdata/pacb/tide-packet.pacb
+
+(transport :bpm 120 :meter [4 4] :dur 13bar :end hold)
+(tempo :at 4bar :bpm 166)
+(track :target jumpPacket
+  (key :at 0bar :value [0 -1 0 -1] :ease hold))
+(trigger :target jumpPacket :at [23b 31b 39b])

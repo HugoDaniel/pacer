@@ -73,7 +73,7 @@ A keyframe. Before the first key a track holds its first value; after the last, 
 
 ### `(trigger …)`
 
-An event lane. At each frame it finds the last scheduled event <= the playhead and writes (phase, count, gate, beats-since) lanes truncated to the target's ncomp. The schedule is EITHER periodic (:every, phased by optional :offset) XOR an explicit ascending :at list — both keys are schema-optional so a missing/duplicated source, a non-positive :every, or an empty/unsorted :at surface as a pacer trigger_invalid diagnostic (with a span), not a bare SJON error.
+An event lane. At each frame it finds the last scheduled event <= the playhead and writes (phase, count, gate, beats-since) lanes truncated to the target's ncomp — or, with :output age, the beats-since lane alone. The schedule is EITHER periodic (:every, phased by optional :offset) XOR an explicit ascending :at list — both keys are schema-optional so a missing/duplicated source, a non-positive :every, or an empty/unsorted :at surface as a pacer trigger_invalid diagnostic (with a span), not a bare SJON error.
 
 | Key | Type | Required | Default | Constraints |
 | --- | --- | --- | --- | --- |
@@ -81,6 +81,7 @@ An event lane. At each frame it finds the last scheduled event <= the playhead a
 | `:every` | `number+unit` | no | — | unit `b`/`bar`/`s`<br>Periodic interval between events; must be > 0 ticks. Exclusive with :at. |
 | `:offset` | `number+unit` | no | — | unit `b`/`bar`/`s`; requires `:every`<br>Phase of the periodic schedule — event k lands at :offset + k*:every; defaults to 0. That default is the one this manifest cannot declare: a :default is unit-free, and dropping the unit off a time-pos would be silent — so it lives in Compile.zig. Meaningless without :every, hence :requires — an :offset beside an explicit :at is dependent_key_missing, not a silent no-op. |
 | `:at` | `vector<number+unit>` | no | — | unit `b`/`bar`/`s`<br>Explicit event positions, strictly ascending in time. Exclusive with :every. |
+| `:output` | `symbol enum` | no | `packet` | one of: `packet`, `age`<br>Which lanes the trigger writes. packet (the default) is the event packet truncated to the target's component count; age is beats-since alone — elapsed musical beats since the latest onset — and needs a scalar target. Either way the write is omitted before the first event. |
 
 Exclusive group (exactly_one): `:every` | `:at`.
 
@@ -235,6 +236,12 @@ Type: `symbol`.
 Explicit event positions for a (trigger …): a vector of time-pos values (b/bar/s). Emptiness and ordering are joined at compile as trigger_invalid, not schema errors.
 
 Type: `vector<number+unit>` — unit `b`/`bar`/`s`.
+
+### trigger-output
+
+What a (trigger …) writes: packet (the four event lanes, truncated to the target's arity) or age (elapsed musical beats since the latest onset — scalar targets only).
+
+Type: `symbol enum` — one of: `packet`, `age`.
 
 ### control-id
 

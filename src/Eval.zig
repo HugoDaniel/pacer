@@ -222,6 +222,71 @@ test "tempo-map: evalSeconds hold clamps at loop_secs" {
     try t_.expectApproxEqAbs(@as(f32, 0.75), (try ev.evalSeconds(2.5))[0].value[0], 1e-6);
 }
 
+test "tempo-map: a held score at or past its end sits ON the final tick" {
+    // The map above is dyadic-exact — loop_secs survives the round trip
+    // back through the one mul+floor — so it cannot see this. Tide's
+    // conductor (166 bpm from 4bar) is not: converting loop_secs lands one
+    // tick SHORT of :dur, and a hold that goes through that conversion
+    // never reaches the score's final tick — a key placed there never
+    // lands. The score puts a step ON it (`:ease hold`: the first value
+    // until the key, the key's own on it), so :dur and :dur−1 differ bit
+    // for bit on a track and on the clock lanes alike.
+    const tg = [_]Compile.Target{
+        .{ .name = "radius", .ncomp = 1 },
+        .{ .name = "beat", .ncomp = 1 },
+        .{ .name = "t", .ncomp = 1 },
+    };
+    var r = try compileScoreWith(
+        \\(transport :bpm 120 :meter [4 4] :dur 13bar :end hold :emit [beat t])
+        \\(tempo :at 4bar :bpm 166)
+        \\(track :target radius
+        \\  (key :at 0b :value 0.0)
+        \\  (key :at 13bar :value 1.0 :ease hold))
+    , &tg);
+    defer r.deinit();
+    var ev = try Evaluator.init(t_.allocator, &r);
+    defer ev.deinit();
+    const map = &r.table.?.transport.map;
+    const dur = r.table.?.transport.dur.?;
+    const loop_secs = r.table.?.transport.loop_secs.?;
+
+    // The seam's part — `tickFromSeconds(secondsFromTick(dur))` coming
+    // back one tick short — is pinned on the seam itself (`TimeMap`'s
+    // "loop_secs is no inverse" test). Here only the consequence: the
+    // hold must not care.
+
+    var buf_ticks: [Writes.encodedLen(3)]u8 align(4) = undefined;
+    var buf_secs: [Writes.encodedLen(3)]u8 align(4) = undefined;
+    const at_dur = try Writes.encode(ev.evalTicks(dur), &buf_ticks);
+
+    // At exactly loop_secs — the final tick's own seconds — and at any
+    // later clock: the frame IS the tick-domain frame at :dur. The step's
+    // key has landed bit-exactly and the clock lanes read the last position.
+    for ([_]f64{ loop_secs, 30.0 }) |seconds| {
+        const frame = try ev.evalSeconds(seconds);
+        try t_.expectEqual(dur, ev.last_tick);
+        try t_.expectEqual(@as(usize, 3), frame.len);
+        try t_.expectEqual(@as(f32, 1), frame[2].value[0]); // radius: the key on :dur
+        try t_.expectEqual(@as(f32, 52), frame[0].value[0]); // beat lane
+        try t_.expectEqual(@as(f32, @floatCast(loop_secs)), frame[1].value[0]); // t lane
+        try t_.expectEqualSlices(u8, at_dur, try Writes.encode(frame, &buf_secs));
+    }
+
+    // One tick before the end the playhead is still short of the step. That
+    // frame is the seam's own in-range answer — the hold leaves it alone.
+    const before = map.secondsFromTick(dur - 1);
+    try t_.expectEqual(dur - 1, try map.tickFromSeconds(before));
+    const pre = try ev.evalSeconds(before);
+    try t_.expectEqual(dur - 1, ev.last_tick);
+    try t_.expectEqual(@as(f32, 0), pre[2].value[0]);
+    try t_.expectEqual(@as(f32, 51.999996), pre[0].value[0]); // beat lane: one tick short of 52, narrowed
+
+    // A NaN clock is no clock — out of range, as on every other path. (The
+    // old seconds clamp was an `@min`, which drops a NaN operand: the clock
+    // read as "past the end" and got the held frame.)
+    try t_.expectError(error.NonFiniteTime, ev.evalSeconds(std.math.nan(f64)));
+}
+
 test "tempo-map: :emit [bpm] steps at the boundary and matches (track :expr bpm) bit-exactly" {
     const bpm_targets = [_]Compile.Target{
         .{ .name = "bpm", .ncomp = 1 },
@@ -1081,6 +1146,381 @@ test "triggers: same time twice → byte-identical encoded writes (cold cursor v
         defer ev2.deinit();
         const b = try Writes.encode(try ev2.evalSeconds(s), &buf_b);
         try t_.expectEqualSlices(u8, a, b);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// (trigger … :output age) — the scalar age projection (plan 16, Tide). The
+// SAME latest-onset search and the SAME one f64 division as the packet's
+// fourth lane (`map.beatOf(since)`), narrowed to f32 once at emission: the
+// scalar equals the packet's lane 3 BIT FOR BIT on every active tick. It is
+// never derived from phase and never from elapsed wall seconds. The write
+// is omitted before the first onset exactly like a packet trigger's, so an
+// idle writer already on the target shows through then.
+// ---------------------------------------------------------------------------
+
+/// The Tide conductor's two targets: the four-lane packet and the scalar.
+const tide_targets = [_]Compile.Target{
+    .{ .name = "jumpPacket", .ncomp = 4 },
+    .{ .name = "signal", .ncomp = 1 },
+};
+
+const ppb: i64 = 180180; // ticks per beat, 4/4
+
+fn bitsOf(x: f32) u32 {
+    return @bitCast(x);
+}
+
+/// One tick of the parity oracle over a `tide_targets` score holding a
+/// packet trigger then an age trigger: the scalar's bits ARE the packet's
+/// lane-3 bits, and the two writes come and go together.
+fn expectAgeEqualsPacket(ev: *Evaluator, tick: i64) !void {
+    const frame = ev.evalTicks(tick);
+    if (frame.len == 0) return; // before the first onset — both omitted
+    try t_.expectEqual(@as(usize, 2), frame.len);
+    const packet = frame[0];
+    const age = frame[1];
+    try t_.expectEqual(@as(u8, 4), packet.ncomp);
+    try t_.expectEqual(@as(u8, 1), age.ncomp);
+    try t_.expectEqual(bitsOf(packet.value[3]), bitsOf(age.value[0]));
+    // The lanes a scalar does not write stay zeroed, like every ncomp < 4 row.
+    try t_.expectEqual(@as(u32, 0), bitsOf(age.value[1]));
+    try t_.expectEqual(@as(u32, 0), bitsOf(age.value[2]));
+    try t_.expectEqual(@as(u32, 0), bitsOf(age.value[3]));
+}
+
+test "trigger :output age: bit-identical to the packet's fourth lane on every active tick" {
+    var r = try compileScoreWith(
+        \\(transport :bpm 120 :meter [4 4] :dur 13bar :end hold)
+        \\(tempo :at 4bar :bpm 166)
+        \\(trigger :target jumpPacket :at [23b 31b 39b])
+        \\(trigger :target signal :at [23b 31b 39b] :output age)
+    , &tide_targets);
+    defer r.deinit();
+    var ev = try Evaluator.init(t_.allocator, &r);
+    defer ev.deinit();
+
+    // Before the first onset BOTH writes are omitted — an empty frame.
+    try t_.expectEqual(@as(usize, 0), ev.evalTicks(22 * ppb).len);
+    try t_.expectEqual(@as(usize, 0), ev.evalTicks(23 * ppb - 1).len);
+
+    // Dense: every tick in a window around each onset, one tick before /
+    // on / after included (the gate lives on ONE tick, so a coarse sweep
+    // can miss it)…
+    for ([_]i64{ 23, 31, 39 }) |beat| {
+        var tick = beat * ppb - 300;
+        while (tick <= beat * ppb + 300) : (tick += 1) try expectAgeEqualsPacket(&ev, tick);
+    }
+    // …and a coarse sweep on a stride that shares no factor with the grid,
+    // from the first onset across the held tail to :dur and past it.
+    var tick: i64 = 22 * ppb + 1;
+    while (tick <= 60 * ppb) : (tick += 997) try expectAgeEqualsPacket(&ev, tick);
+}
+
+test "trigger :output age: the conductor's values — idle shows through, then the age" {
+    var r = try compileScoreWith(
+        \\(transport :bpm 120 :meter [4 4] :dur 13bar :end hold)
+        \\(tempo :at 4bar :bpm 166)
+        \\(track :target signal
+        \\  (key :at 0b :value -1 :ease hold))
+        \\(trigger :target signal :at [23b 31b 39b] :output age)
+    , tide_targets[1..]);
+    defer r.deinit();
+    var ev = try Evaluator.init(t_.allocator, &r);
+    defer ev.deinit();
+
+    // The idle writer establishes −1 every sample. Before the first onset
+    // of a traversal the trigger omits its write, so the frame is the idle
+    // entry alone — the brief's folded −1.
+    const idleOnly = struct {
+        fn check(e: *Evaluator, tick: i64) !void {
+            const frame = e.evalTicks(tick);
+            try t_.expectEqual(@as(usize, 1), frame.len);
+            try t_.expectEqual(@as(f32, -1), frame[0].value[0]);
+        }
+    }.check;
+    try idleOnly(&ev, 0);
+    try idleOnly(&ev, 22 * ppb);
+    try idleOnly(&ev, 23 * ppb - 1);
+
+    // From the first onset on: [idle, age] in write order — an in-order
+    // consumer folds the age over the idle value.
+    const ageAt = struct {
+        fn check(e: *Evaluator, tick: i64, want: f32) !void {
+            const frame = e.evalTicks(tick);
+            try t_.expectEqual(@as(usize, 2), frame.len);
+            try t_.expectEqual(@as(f32, -1), frame[0].value[0]);
+            try t_.expectEqual(bitsOf(want), bitsOf(frame[1].value[0]));
+        }
+    }.check;
+    try ageAt(&ev, 23 * ppb, 0); // first onset
+    try ageAt(&ev, 23 * ppb + ppb / 2, 0.5); // 23.5b
+    try ageAt(&ev, 31 * ppb, 0); // second onset restarts the age
+    try ageAt(&ev, 39 * ppb, 0); // last onset — no successor, the tail ages on
+    try ageAt(&ev, 40 * ppb, 1);
+    try ageAt(&ev, 46 * ppb, 7);
+
+    // A reverse seek back before the first onset: nothing is retained.
+    try idleOnly(&ev, 22 * ppb);
+    // …and the held tail past :dur (52b) freezes at its last age.
+    try ageAt(&ev, 60 * ppb, 13);
+}
+
+test "trigger :output age: an onset on the score's final beat fires through the seconds-domain hold" {
+    // A fourth onset at 52b — :dur 13bar exactly, the score's last tick.
+    // The tick domain reaches it (the hold folds onto :dur), and the
+    // seconds-domain hold a host drives must too. It did not through
+    // 0.2.0: the clamp converted loop_secs back through the one mul+floor,
+    // which lands one tick short under this map — the final onset never
+    // fired, and the tail froze a tick before it.
+    var r = try compileScoreWith(
+        \\(transport :bpm 120 :meter [4 4] :dur 13bar :end hold)
+        \\(tempo :at 4bar :bpm 166)
+        \\(track :target jumpPacket
+        \\  (key :at 0bar :value [0 -1 0 -1] :ease hold))
+        \\(track :target signal
+        \\  (key :at 0bar :value -1 :ease hold))
+        \\(trigger :target jumpPacket :at [23b 31b 39b 52b])
+        \\(trigger :target signal :at [23b 31b 39b 52b] :output age)
+    , &tide_targets);
+    defer r.deinit();
+    var ev = try Evaluator.init(t_.allocator, &r);
+    defer ev.deinit();
+    const map = &r.table.?.transport.map;
+    const final = 52 * ppb;
+
+    var buf_ticks: [Writes.encodedLen(4)]u8 align(4) = undefined;
+    var buf_secs: [Writes.encodedLen(4)]u8 align(4) = undefined;
+
+    // One tick before the final onset, still in range: the latest onset is
+    // 39b's, thirteen beats less this tick ago — phase saturated, count 2,
+    // gate off — and the scalar is the packet's fourth lane bit for bit.
+    const before = map.secondsFromTick(final - 1);
+    try t_.expectEqual(final - 1, try map.tickFromSeconds(before));
+    const pre = try ev.evalSeconds(before);
+    try t_.expectEqual(@as(usize, 4), pre.len); // idle, idle, packet, age
+    try t_.expectEqual(@as(f32, 2), pre[2].value[1]);
+    try t_.expectEqual(@as(f32, 0), pre[2].value[2]);
+    try t_.expect(bitsOf(pre[3].value[0]) != bitsOf(@as(f32, 13)));
+    try t_.expect(bitsOf(pre[2].value[3]) == bitsOf(pre[3].value[0]));
+
+    // At the final tick's own seconds, and at any later clock: the onset
+    // has fired in both spellings — the very frame the tick domain gives.
+    const at_final = try Writes.encode(ev.evalTicks(final), &buf_ticks);
+    for ([_]f64{ r.table.?.transport.loop_secs.?, 30.0 }) |seconds| {
+        const frame = try ev.evalSeconds(seconds);
+        try t_.expectEqual(final, ev.last_tick);
+        try t_.expectEqualSlices(u8, at_final, try Writes.encode(frame, &buf_secs));
+        // The last explicit onset: phase holds 1, count 3, gate on, age 0.
+        try t_.expectEqual([4]f32{ 1, 3, 1, 0 }, frame[2].value);
+        try t_.expectEqual([4]f32{ 0, 0, 0, 0 }, frame[3].value);
+    }
+}
+
+test "trigger :output age on a periodic schedule: an offset alone is no hit; the age restarts at every event" {
+    var r = try compileScoreWith(
+        \\(transport :bpm 120 :meter [4 4] :dur 2bar :end loop)
+        \\(trigger :target jumpPacket :every 2b :offset 1b)
+        \\(trigger :target signal :every 2b :offset 1b :output age)
+    , &tide_targets);
+    defer r.deinit();
+    var ev = try Evaluator.init(t_.allocator, &r);
+    defer ev.deinit();
+
+    // The offset phases the schedule; before the first event it creates
+    // nothing to measure from — omitted, not 0.
+    try t_.expectEqual(@as(usize, 0), ev.evalTicks(0).len);
+    try t_.expectEqual(@as(usize, 0), ev.evalTicks(1 * ppb - 1).len);
+
+    // Events at 1b, 3b, 5b, 7b: the age restarts at each one.
+    try t_.expectEqual(@as(f32, 0), ev.evalTicks(1 * ppb)[1].value[0]);
+    try t_.expectEqual(@as(f32, 1), ev.evalTicks(2 * ppb)[1].value[0]);
+    try t_.expectEqual(@as(f32, 0), ev.evalTicks(3 * ppb)[1].value[0]);
+    try t_.expectEqual(@as(f32, 1), ev.evalTicks(4 * ppb)[1].value[0]); // one beat past 3b
+    var tick: i64 = 0;
+    while (tick <= 8 * ppb) : (tick += 1) try expectAgeEqualsPacket(&ev, tick);
+
+    // Under :end loop an 8-beat transport wraps 9b to 1b — the periodic
+    // schedule resets on the local timeline (age 0 again, not 8).
+    try t_.expectEqual(@as(f32, 0), ev.evalTicks(9 * ppb)[1].value[0]);
+    try expectAgeEqualsPacket(&ev, 9 * ppb);
+}
+
+test "scened trigger :output age: the window gate brackets the write, and the window end closes it" {
+    var r = try compileScoreWith(
+        \\(transport :bpm 120 :meter [4 4])
+        \\(scene :name drop :at 4b :dur 8b
+        \\  (trigger :target jumpPacket :at [2b 5b])
+        \\  (trigger :target signal :at [2b 5b] :output age))
+    , &tide_targets);
+    defer r.deinit();
+    var ev = try Evaluator.init(t_.allocator, &r);
+    defer ev.deinit();
+
+    // Window [4b, 12b); onsets fold to 6b and 9b.
+    try t_.expectEqual(@as(usize, 0), ev.evalTicks(3 * ppb).len); // gated out
+    try t_.expectEqual(@as(usize, 0), ev.evalTicks(4 * ppb).len); // inside, before the first onset
+    try t_.expectEqual(@as(f32, 0), ev.evalTicks(6 * ppb)[1].value[0]);
+    try t_.expectEqual(@as(f32, 2), ev.evalTicks(8 * ppb)[1].value[0]);
+    try t_.expectEqual(@as(f32, 0), ev.evalTicks(9 * ppb)[1].value[0]);
+    // The LAST tick of the window still writes; the end tick (exclusive)
+    // omits — the age does not leak past the scene.
+    try expectAgeEqualsPacket(&ev, 12 * ppb - 1);
+    try t_.expectEqual(@as(usize, 0), ev.evalTicks(12 * ppb).len);
+}
+
+test "trigger :output age is a pure function of the tick — cold cursors, reverse seeks and skipped wakes agree" {
+    var r = try compileScoreWith(
+        \\(transport :bpm 120 :meter [4 4] :dur 13bar :end hold)
+        \\(tempo :at 4bar :bpm 166)
+        \\(track :target signal
+        \\  (key :at 0b :value -1 :ease hold))
+        \\(trigger :target signal :at [23b 31b 39b] :output age)
+    , tide_targets[1..]);
+    defer r.deinit();
+    var ev = try Evaluator.init(t_.allocator, &r);
+    defer ev.deinit();
+
+    var buf_warm: [Writes.encodedLen(2)]u8 align(4) = undefined;
+    var buf_cold: [Writes.encodedLen(2)]u8 align(4) = undefined;
+    // One playhead: forward, a wake SKIPPED across an entire onset (22b →
+    // 46b never samples 23b/31b/39b), a reverse seek to before the first
+    // onset, and the same tick twice. Every frame must equal what a fresh
+    // evaluator — cold cursor, no history — produces for that tick alone.
+    const ticks = [_]i64{
+        22 * ppb, 46 * ppb, 46 * ppb, 22 * ppb, 39 * ppb, 38 * ppb, 40 * ppb, 23 * ppb, 0, 60 * ppb, 31 * ppb,
+    };
+    for (ticks) |tick| {
+        const warm = try Writes.encode(ev.evalTicks(tick), &buf_warm);
+        var cold = try Evaluator.init(t_.allocator, &r);
+        defer cold.deinit();
+        const fresh = try Writes.encode(cold.evalTicks(tick), &buf_cold);
+        try t_.expectEqualSlices(u8, fresh, warm);
+    }
+}
+
+test "trigger :output age keeps write order: a later trigger or a control overrides it, an earlier one does not" {
+    // Table order is the write order an in-order consumer folds: rows in
+    // build order, controls last. An age trigger neither claims nor loses
+    // its slot — "the latest onset wins" is about the schedule, never about
+    // other writers on the target.
+    var r = try compileScoreWith(
+        \\(transport :bpm 120 :meter [4 4])
+        \\(control :id force :target signal :value 9)
+        \\(trigger :target signal :at [23b] :output age)
+        \\(trigger :target signal :every 1b :output packet)
+    , tide_targets[1..]);
+    defer r.deinit();
+    var ev = try Evaluator.init(t_.allocator, &r);
+    defer ev.deinit();
+
+    // 23.5b: [age 0.5, phase 0.5, control 9] — the later packet trigger
+    // (scalar ⇒ phase) overrides the age, and the control overrides both.
+    const frame = ev.evalTicks(23 * ppb + ppb / 2);
+    try t_.expectEqual(@as(usize, 3), frame.len);
+    try t_.expectEqual(@as(f32, 0.5), frame[0].value[0]);
+    try t_.expectEqual(@as(f32, 0.5), frame[1].value[0]);
+    try t_.expectEqual(@as(f32, 9), frame[2].value[0]);
+    // Before the age trigger's first onset it writes nothing, so the frame
+    // is [phase, control] — no hole is left behind.
+    const early = ev.evalTicks(10 * ppb);
+    try t_.expectEqual(@as(usize, 2), early.len);
+    try t_.expectEqual(@as(f32, 0), early[0].value[0]);
+
+    // Authoring the age trigger LAST hands it the last word instead.
+    var flipped = try compileScoreWith(
+        \\(transport :bpm 120 :meter [4 4])
+        \\(trigger :target signal :every 1b :output packet)
+        \\(trigger :target signal :at [23b] :output age)
+    , tide_targets[1..]);
+    defer flipped.deinit();
+    var ev2 = try Evaluator.init(t_.allocator, &flipped);
+    defer ev2.deinit();
+    const last = ev2.evalTicks(23 * ppb + ppb / 2);
+    try t_.expectEqual(@as(usize, 2), last.len);
+    try t_.expectEqual(@as(f32, 0.5), last[0].value[0]);
+    try t_.expectEqual(bitsOf(@as(f32, 0.5)), bitsOf(last[1].value[0]));
+}
+
+test "trigger :output age: coincident events agree on the onset tick and part after it" {
+    // Two schedules quantized onto the same onsets 23b/31b/39b: explicit
+    // (no successor) and periodic (a successor at 47b). They agree on
+    // every tick up to 47b; there the periodic one restarts while the
+    // explicit one keeps aging — each faithful to ITS schedule.
+    var r = try compileScoreWith(
+        \\(transport :bpm 120 :meter [4 4])
+        \\(trigger :target jumpPacket :at [23b 31b 39b])
+        \\(trigger :target signal :every 8b :offset 23b :output age)
+    , &tide_targets);
+    defer r.deinit();
+    var ev = try Evaluator.init(t_.allocator, &r);
+    defer ev.deinit();
+    try t_.expectEqual(@as(usize, 0), ev.evalTicks(23 * ppb - 1).len); // before both first onsets
+    for ([_]i64{ 23, 31, 39 }) |beat| try expectAgeEqualsPacket(&ev, beat * ppb);
+    var tick: i64 = 23 * ppb;
+    while (tick < 47 * ppb) : (tick += 733) try expectAgeEqualsPacket(&ev, tick);
+    try t_.expectEqual(@as(f32, 8), ev.evalTicks(47 * ppb)[0].value[3]); // explicit: no successor
+    try t_.expectEqual(@as(f32, 0), ev.evalTicks(47 * ppb)[1].value[0]); // periodic: restarted
+}
+
+test "trigger :output age: off-grid onsets measure from their own tick" {
+    var r = try compileScoreWith(
+        \\(transport :bpm 120 :meter [4 4])
+        \\(trigger :target jumpPacket :at [23.5b 31.25b])
+        \\(trigger :target signal :at [23.5b 31.25b] :output age)
+    , &tide_targets);
+    defer r.deinit();
+    var ev = try Evaluator.init(t_.allocator, &r);
+    defer ev.deinit();
+    try t_.expectEqual(@as(usize, 0), ev.evalTicks(23 * ppb + ppb / 2 - 1).len);
+    try t_.expectEqual(@as(f32, 0.5), ev.evalTicks(24 * ppb)[1].value[0]);
+    try t_.expectEqual(@as(f32, 0), ev.evalTicks(31 * ppb + ppb / 4)[1].value[0]);
+    try t_.expectEqual(@as(f32, 0.75), ev.evalTicks(32 * ppb)[1].value[0]);
+    var tick: i64 = 23 * ppb;
+    while (tick <= 33 * ppb) : (tick += 1) try expectAgeEqualsPacket(&ev, tick);
+
+    // A non-dyadic onset lands on whatever tick its one mul+floor gives;
+    // the age is measured from THAT tick, so the oracle is the packet.
+    var odd = try compileScoreWith(
+        \\(transport :bpm 120 :meter [4 4])
+        \\(trigger :target jumpPacket :at [23.1b])
+        \\(trigger :target signal :at [23.1b] :output age)
+    , &tide_targets);
+    defer odd.deinit();
+    var ev2 = try Evaluator.init(t_.allocator, &odd);
+    defer ev2.deinit();
+    try t_.expectEqual(@as(i64, @intFromFloat(@floor(23.1 * @as(f64, @floatFromInt(ppb))))), odd.table.?.tracks[1].source.trigger.at[0]);
+    tick = 23 * ppb;
+    while (tick <= 25 * ppb) : (tick += 1) try expectAgeEqualsPacket(&ev2, tick);
+}
+
+test "an empty authored schedule lowers to the idle track alone — an explicit empty :at is still trigger_invalid" {
+    // A lowering with no onsets drops the trigger form: what reaches pacer
+    // is the idle writer by itself, which writes its value every sample.
+    var r = try compileScoreWith(
+        \\(transport :bpm 120 :meter [4 4])
+        \\(track :target signal
+        \\  (key :at 0b :value -1 :ease hold))
+    , tide_targets[1..]);
+    defer r.deinit();
+    var ev = try Evaluator.init(t_.allocator, &r);
+    defer ev.deinit();
+    try t_.expectEqual(@as(usize, 1), r.table.?.tracks.len);
+    for ([_]i64{ 0, 22 * ppb, 23 * ppb, 46 * ppb }) |tick| {
+        const frame = ev.evalTicks(tick);
+        try t_.expectEqual(@as(usize, 1), frame.len);
+        try t_.expectEqual(@as(f32, -1), frame[0].value[0]);
+    }
+    // The degenerate form itself is refused, under either output: a
+    // trigger with no event has nothing to measure from.
+    for ([_][:0]const u8{
+        "(transport :bpm 120)\n(trigger :target signal :at [])",
+        "(transport :bpm 120)\n(trigger :target signal :at [] :output age)",
+    }) |src| {
+        var bad = try Compile.compile(t_.allocator, test_support.schema(), src, tide_targets[1..]);
+        defer bad.deinit();
+        try t_.expect(!bad.ok());
+        try t_.expect(bad.findDiag(.trigger_invalid) != null);
     }
 }
 

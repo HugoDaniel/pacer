@@ -1,0 +1,6 @@
+; `:output age` writes ONE lane, so it needs a scalar target. On a
+; three-lane target the VALUE is the located span — a pacer diagnostic,
+; not a bare SJON error.
+(transport :bpm 120)
+
+(trigger :target tint :at [4b 8b] :output age)

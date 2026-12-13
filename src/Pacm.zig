@@ -42,8 +42,9 @@
 //!            [key_ref_count u32] key_ref_count × { ease_ref u16 }
 //!     'TMPO' [count u32] count × 16 { tick i64, bpm f64 }
 //!     'SNAM' [count u32] count × { name_len u32, name bytes }
+//!     'TOUT' [count u32] count × 8 { track u32, output u8, pad×3 }
 //!
-//! 'SNAM' (plan 05) rides the stream's tail, parallel to 'SCEN': same
+//! 'SNAM' (plan 05) rides after 'TMPO', parallel to 'SCEN': same
 //! count, same order, names the verbatim source bytes of each scene's
 //! `:name` symbol — carried EXACTLY, so a binary consumer reports names
 //! with no source text. Omitted when the scene count is 0 (a sceneless
@@ -52,6 +53,15 @@
 //! (bounds only — symbol bodies are ASCII-permissive). A pre-SNAM blob
 //! decodes with every scene name ABSENT (null), the spelling a source-
 //! holding consumer keys its `'SCEN'`-span fallback on.
+//!
+//! 'TOUT' (plan 16, Tide) rides the stream's tail: one record per
+//! trigger row whose `:output` is NOT the default `packet` — the row's
+//! index and the output ordinal — in strictly ascending track order.
+//! Omitted when no such row exists (a blob without `:output` stays
+//! byte-stable); the decoder requires each record to name a `trigger`
+//! row, to carry a KNOWN non-default ordinal with zero pad, and to
+//! ascend. An absent section, or no record for a row, reads as
+//! `packet` — the null a consumer's default keys on, like `'SNAM'`.
 //!
 //! Role and invariants:
 //!
@@ -102,8 +112,16 @@ pub const TEMPO_SECTION_ID: u32 = 0x4f504d54;
 /// `"SNAM"` read LE — the scene-name section id (frozen copy of
 /// `Abi.SNAM_SECTION_ID`; the byte spelling is `"SNAM"`, 0x53 0x4E
 /// 0x41 0x4D, read as one little-endian u32). Rides the section
-/// stream's tail, parallel to `'SCEN'`.
+/// stream before `'TOUT'`, parallel to `'SCEN'`.
 pub const SNAM_SECTION_ID: u32 = 0x4D414E53;
+/// `"TOUT"` read LE — the trigger-output section id (frozen copy of
+/// `Abi.TOUT_SECTION_ID`; the byte spelling is `"TOUT"`, 0x54 0x4F
+/// 0x55 0x54, read as one little-endian u32). Rides the section
+/// stream's tail: the non-default trigger outputs, in track order.
+pub const TOUT_SECTION_ID: u32 = 0x54554F54;
+/// Bytes per trigger-output record inside the `'TOUT'` payload (frozen
+/// copy of `Abi.TOUT_REC_LEN`).
+pub const TOUT_REC_LEN: usize = 8;
 /// Bytes per tempo-segment record inside the `'TMPO'` payload.
 pub const TEMPO_REC_LEN: usize = 16;
 /// Bytes per compiled-op record inside an `'EASE'` program.
@@ -120,6 +138,17 @@ pub const TrackSource = enum(u8) { keys = 0, expr = 1, trigger = 2, pattern = 3 
 /// A control's widget kind, as the `'PACM'` `type` byte spells it
 /// (frozen copy of `TrackTable.ControlType`'s wire ordinals).
 pub const ControlKind = enum(u8) { slider = 0, xy = 1, color = 2 };
+
+/// A trigger row's `:output`, as the `'TOUT'` record and the `'PACB'`
+/// `'TRAK'` `trig_output` byte spell it (frozen copy of
+/// `TrackTable.TriggerOutput`'s wire ordinals). `packet` is never
+/// carried — an absent record means it.
+pub const TriggerOutput = enum(u8) { packet = 0, age = 1 };
+
+/// Highest `'TOUT'` output ordinal — `TrackTable.TriggerOutput`'s last
+/// variant (frozen copy; a byte above this names no output the runtime
+/// knows).
+pub const MAX_TRIGGER_OUTPUT: u8 = 1;
 
 /// Highest legal `'EASE'` op ordinal — `Easing.Op`'s 22 variants, 0..21
 /// (frozen copy; a byte above this is not an op the runtime can name).
@@ -249,6 +278,9 @@ pub const MetaView = struct {
     tmpo: ?[]const u8 = null,
     /// The `'SNAM'` payload when present (names parallel to `'SCEN'`).
     snam: ?[]const u8 = null,
+    /// The `'TOUT'` payload when present (the non-default trigger
+    /// outputs, in track order).
+    tout: ?[]const u8 = null,
 
     pub fn trackCount(self: *const MetaView) usize {
         return self.tracks.len / META_TRACK_LEN;
@@ -367,6 +399,28 @@ pub const MetaView = struct {
         return p[epos + 4 ..][0..name_len];
     }
 
+    pub fn toutCount(self: *const MetaView) usize {
+        const p = self.tout orelse return 0;
+        return std.mem.readInt(u32, p[0..4], .little);
+    }
+
+    /// The `:output` a `'TOUT'` record spells for track `i`, or null when
+    /// none names it — the section is absent, or the row writes the
+    /// default `packet`. The walk cannot go out of bounds: `decode`
+    /// proved every record (and its ordinal) before this view escaped;
+    /// accessors are assert-based, the house discipline.
+    pub fn triggerOutput(self: *const MetaView, i: usize) ?TriggerOutput {
+        const p = self.tout orelse return null;
+        var pos: usize = 4;
+        for (0..self.toutCount()) |_| {
+            const row = std.mem.readInt(u32, p[pos..][0..4], .little);
+            // Records strictly ascend: passing `i` means none names it.
+            if (row >= i) return if (row == i) @enumFromInt(p[pos + 4]) else null;
+            pos += TOUT_REC_LEN;
+        }
+        return null;
+    }
+
     pub fn tempoCount(self: *const MetaView) usize {
         const p = self.tmpo orelse return 0;
         return std.mem.readInt(u32, p[0..4], .little);
@@ -456,7 +510,11 @@ fn readLanes(b: *const [16]u8) [4]f32 {
 /// when no `'SCEN'` has been seen yet (names ride after the scenes
 /// they parallelize — the fixed encoder order), when its count breaks
 /// parallelism with `'SCEN'`, when an entry's `name_len` overruns the
-/// payload, or when its entries leave trailing payload bytes.
+/// payload, or when its entries leave trailing payload bytes. A `'TOUT'`
+/// frame additionally refuses when it repeats, when its count does not
+/// account exactly for its records, when a record carries the default
+/// `packet`, an unknown ordinal, or set pad bytes, when it names a row
+/// that is not a trigger, or when the records do not strictly ascend.
 pub fn decode(blob: []const u8) ?MetaView {
     if (blob.len < META_HEADER_LEN) return null;
     if (std.mem.readInt(u32, blob[0..4], .little) != META_MAGIC) return null;
@@ -602,6 +660,36 @@ pub fn decode(blob: []const u8) ?MetaView {
                 // every other section — trailing slack is a defect.
                 if (epos != payload.len) return null;
                 view.snam = payload;
+            },
+            TOUT_SECTION_ID => {
+                if (view.tout != null) return null; // a repeat is a defect
+                if (plen < 4) return null;
+                const n = std.mem.readInt(u32, payload[0..4], .little);
+                if (4 + @as(u64, n) * TOUT_REC_LEN != plen) return null;
+                // Present-but-empty is the degenerate spelling of the
+                // OMITTED section — the encoder never writes a frame
+                // with nothing to say.
+                if (n == 0) return null;
+                // Every record names a REAL trigger row, strictly
+                // ascending (one spelling: track order), and carries a
+                // KNOWN non-default ordinal — `packet` (0) is what the
+                // omitted section already means. Checked here because
+                // `triggerOutput` hands the ordinal back as an enum.
+                var prev: ?u32 = null;
+                for (0..n) |k| {
+                    const r = payload[4 + k * TOUT_REC_LEN ..][0..TOUT_REC_LEN];
+                    if (r[4] == 0 or r[4] > MAX_TRIGGER_OUTPUT) return null;
+                    if (r[5] != 0 or r[6] != 0 or r[7] != 0) return null;
+                    const track = std.mem.readInt(u32, r[0..4], .little);
+                    if (track >= view.trackCount()) return null;
+                    if (view.tracks[@as(usize, track) * META_TRACK_LEN + 4] !=
+                        @intFromEnum(TrackSource.trigger)) return null;
+                    if (prev) |p| {
+                        if (track <= p) return null;
+                    }
+                    prev = track;
+                }
+                view.tout = payload;
             },
             else => {}, // unknown id — skipped by length, the TLV contract
         }
@@ -1226,4 +1314,183 @@ test "Pacm: 'SNAM' name bytes are carried verbatim (bounds checked, content neve
 
     const v = decode(buf[0..len]) orelse return error.TestExpectedDecode;
     try t.expectEqualSlices(u8, &hostile, v.scene(0).name orelse return error.TestExpectedName);
+}
+
+// ---------------------------------------------------------------------------
+// 'TOUT' — the trigger-output section (plan 16, Tide). The wire shape is
+// the encoder's: [count u32] count × 8 { track u32, output u8, pad×3 },
+// records strictly ascending, each naming a trigger row, each carrying a
+// non-default output (an absent section or record reads as `packet`).
+// Hand-built per the house rule: a malformed-input case per refusal.
+// ---------------------------------------------------------------------------
+
+/// `minimalBlob` with `extra` track records spliced in after the keys
+/// row — scalar triggers (source 2) that the key and control records
+/// follow. The rows a `'TOUT'` record may name are 1..extra.
+fn triggerBlob(dest: []u8, extra: usize) usize {
+    const base = minimalBlob(dest);
+    const gap = META_HEADER_LEN + META_TRACK_LEN;
+    const grow = extra * META_TRACK_LEN;
+    std.mem.copyBackwards(u8, dest[gap + grow .. base + grow], dest[gap..base]);
+    @memset(dest[gap..][0..grow], 0);
+    for (0..extra) |i| {
+        dest[gap + i * META_TRACK_LEN + 3] = 1; // ncomp
+        dest[gap + i * META_TRACK_LEN + 4] = @intFromEnum(TrackSource.trigger);
+    }
+    std.mem.writeInt(u32, dest[28..32], @intCast(1 + extra), .little); // track_count
+    return base + grow;
+}
+
+/// Hand-built `'TOUT'` payload: [count] then one { track, output, pad }
+/// record per (track, output) pair, byte for byte as the encoder
+/// spells it.
+fn toutPayload(dest: []u8, recs: []const [2]u8) []const u8 {
+    @memset(dest[0 .. 4 + recs.len * TOUT_REC_LEN], 0);
+    std.mem.writeInt(u32, dest[0..4], @intCast(recs.len), .little);
+    for (recs, 0..) |rec, i| {
+        const at = 4 + i * TOUT_REC_LEN;
+        std.mem.writeInt(u32, dest[at..][0..4], rec[0], .little);
+        dest[at + 4] = rec[1];
+    }
+    return dest[0 .. 4 + recs.len * TOUT_REC_LEN];
+}
+
+/// `decode` over `b` must refuse — never a view.
+fn expectRefused(b: []const u8) !void {
+    try t.expectEqual(@as(?MetaView, null), decode(b));
+}
+
+/// The blob in `b` up to `at`, then one `'TOUT'` frame carrying `payload`.
+fn withTout(b: []u8, at: usize, payload: []const u8) []const u8 {
+    return b[0..appendSection(b, at, TOUT_SECTION_ID, payload)];
+}
+
+test "Pacm: a 'TOUT' section lands the non-default trigger outputs" {
+    var buf: [1024]u8 = undefined;
+    var scratch: [64]u8 = undefined;
+    const base = triggerBlob(&buf, 1);
+
+    // No section: every row reads as the caller's default (null).
+    {
+        const v = decode(buf[0..base]) orelse return error.TestExpectedDecode;
+        try t.expectEqual(@as(usize, 2), v.trackCount());
+        try t.expectEqual(@as(usize, 0), v.toutCount());
+        try t.expectEqual(@as(?TriggerOutput, null), v.triggerOutput(0));
+        try t.expectEqual(@as(?TriggerOutput, null), v.triggerOutput(1));
+    }
+    // One record naming the trigger row: 1 → age. The keys row stays
+    // unnamed, and so does every index past the table.
+    {
+        const len = appendSection(&buf, base, TOUT_SECTION_ID, toutPayload(&scratch, &.{.{ 1, 1 }}));
+        const v = decode(buf[0..len]) orelse return error.TestExpectedDecode;
+        try t.expectEqual(@as(usize, 1), v.toutCount());
+        try t.expectEqual(@as(?TriggerOutput, .age), v.triggerOutput(1));
+        try t.expectEqual(@as(?TriggerOutput, null), v.triggerOutput(0));
+        try t.expectEqual(@as(?TriggerOutput, null), v.triggerOutput(2));
+    }
+    // An unknown section between the records and the tail — the TLV
+    // contract in the new direction: a future section before 'TOUT'.
+    {
+        const mid = appendSection(&buf, base, 0x5a5a5a5a, &[_]u8{ 1, 2, 3 });
+        const len = appendSection(&buf, mid, TOUT_SECTION_ID, toutPayload(&scratch, &.{.{ 1, 1 }}));
+        const v = decode(buf[0..len]) orelse return error.TestExpectedDecode;
+        try t.expectEqual(@as(?TriggerOutput, .age), v.triggerOutput(1));
+    }
+    // …and after it: the reader walks to exact end, skipping by length.
+    {
+        const tout = appendSection(&buf, base, TOUT_SECTION_ID, toutPayload(&scratch, &.{.{ 1, 1 }}));
+        const len = appendSection(&buf, tout, 0x5a5a5a5a, &[_]u8{9});
+        const v = decode(buf[0..len]) orelse return error.TestExpectedDecode;
+        try t.expectEqual(@as(?TriggerOutput, .age), v.triggerOutput(1));
+    }
+}
+
+test "Pacm: 'TOUT' shapes that break the reader contract are refused" {
+    var buf: [1024]u8 = undefined;
+    var scratch: [64]u8 = undefined;
+    const base = triggerBlob(&buf, 2); // rows 1 and 2 are triggers
+
+    // (a) No room for a count; and a count of zero — the degenerate
+    // spelling of the section the encoder OMITS when nothing is aged.
+    try expectRefused(withTout(&buf, base, &[_]u8{ 0, 0, 0 }));
+    try expectRefused(withTout(&buf, base, toutPayload(&scratch, &.{})));
+
+    // (b) Count lies over a well-formed record set: up, down, and the
+    // u32 extreme (widened arithmetic — never a wrap into acceptance);
+    // and a count that under-reports two records.
+    for ([_]u32{ 2, 0, std.math.maxInt(u32) }) |count| {
+        const p = toutPayload(&scratch, &.{.{ 1, 1 }});
+        std.mem.writeInt(u32, scratch[0..4], count, .little);
+        try expectRefused(withTout(&buf, base, p));
+    }
+    {
+        const p = toutPayload(&scratch, &.{ .{ 1, 1 }, .{ 2, 1 } });
+        std.mem.writeInt(u32, scratch[0..4], 1, .little);
+        try expectRefused(withTout(&buf, base, p));
+    }
+
+    // (c) The output byte: the default spelled as a record, and every
+    // ordinal past `age`.
+    for ([_]u8{ 0, 2, 0xff }) |bad| {
+        try expectRefused(withTout(&buf, base, toutPayload(&scratch, &.{.{ 1, bad }})));
+    }
+    // (d) Each pad byte, alone.
+    for (5..8) |pad| {
+        const p = toutPayload(&scratch, &.{.{ 1, 1 }});
+        scratch[pad] = 1;
+        try expectRefused(withTout(&buf, base, p));
+    }
+    // (e) The row: past the table and the u32 extreme; and a REAL row
+    // that is not a trigger (track 0 is the keys row).
+    for ([_]u32{ 3, std.math.maxInt(u32) }) |bad| {
+        const p = toutPayload(&scratch, &.{.{ 1, 1 }});
+        std.mem.writeInt(u32, scratch[4..8], bad, .little);
+        try expectRefused(withTout(&buf, base, p));
+    }
+    try expectRefused(withTout(&buf, base, toutPayload(&scratch, &.{.{ 0, 1 }})));
+
+    // (f) Order — descending, and a duplicate — over rows that are both
+    // real triggers.
+    for ([_][]const [2]u8{ &.{ .{ 2, 1 }, .{ 1, 1 } }, &.{ .{ 1, 1 }, .{ 1, 1 } } }) |recs| {
+        try expectRefused(withTout(&buf, base, toutPayload(&scratch, recs)));
+    }
+
+    // (g) A duplicate 'TOUT': the tail, then a second frame after it.
+    {
+        const p = toutPayload(&scratch, &.{.{ 1, 1 }});
+        const one = appendSection(&buf, base, TOUT_SECTION_ID, p);
+        const two = appendSection(&buf, one, TOUT_SECTION_ID, p);
+        try expectRefused(buf[0..two]);
+    }
+
+    // …while the well-formed two-record section, every field the same,
+    // decodes.
+    {
+        const len = appendSection(&buf, base, TOUT_SECTION_ID, toutPayload(&scratch, &.{ .{ 1, 1 }, .{ 2, 1 } }));
+        const v = decode(buf[0..len]) orelse return error.TestExpectedDecode;
+        try t.expectEqual(@as(usize, 2), v.toutCount());
+        try t.expectEqual(@as(?TriggerOutput, .age), v.triggerOutput(1));
+        try t.expectEqual(@as(?TriggerOutput, .age), v.triggerOutput(2));
+    }
+}
+
+test "Pacm: every prefix that cuts a 'TOUT' frame is refused (section boundaries excepted)" {
+    var buf: [1024]u8 = undefined;
+    var scratch: [128]u8 = undefined;
+    const base = triggerBlob(&buf, 2);
+    const with_scen = appendSection(&buf, base, SCENES_SECTION_ID, scenPayload(&scratch));
+    const len = appendSection(&buf, with_scen, TOUT_SECTION_ID, toutPayload(scratch[64..], &.{ .{ 1, 1 }, .{ 2, 1 } }));
+
+    // A prefix landing exactly on a section boundary is a valid shorter
+    // blob (the stream is self-delimiting). Every other prefix cuts a
+    // record, a frame header or a payload mid-flight and must refuse.
+    var n: usize = 0;
+    while (n < len) : (n += 1) {
+        const got = decode(buf[0..n]);
+        if (n == base or n == with_scen or n == len) {
+            if (got == null) return error.TestExpectedDecode;
+        } else if (got != null) {
+            return error.WronglyAccepted;
+        }
+    }
 }

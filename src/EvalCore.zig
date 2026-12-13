@@ -34,9 +34,10 @@
 //!
 //! Per-frame evaluator — the hot path.
 //!
-//! `evalSeconds(t)` is one mul+floor to ticks (the `TimeMap` seam),
-//! end-behavior wrap/clamp, then a bounded loop over tracks. Keyframe
-//! tracks: per-track last-segment cache (the playhead is
+//! `evalSeconds(t)` is one mul+floor to ticks (the `TimeMap` seam) behind
+//! the end-behavior wrap (a mapped `:end hold` lands on `dur` directly at
+//! or past its edge — see `evalSeconds`), then a bounded loop over tracks.
+//! Keyframe tracks: per-track last-segment cache (the playhead is
 //! near-monotonic, so the common case is O(1)), unclamped f64 lerp
 //! through the easing program, truncation to f32 at emission — no
 //! allocation, no AST access, no recursion. Expr tracks: the `:expr`
@@ -48,7 +49,8 @@
 //! `divFloor`; explicit: the same near-monotonic cursor cache as
 //! keyframes) and writes the (phase, count, gate, beats-since) lanes,
 //! each an i64 tick delta through one f64 division, truncated to the
-//! target's ncomp — before the first event the write is omitted.
+//! target's ncomp — or, for a row whose `:output` is `age`, the fourth
+//! lane alone into a scalar — before the first event the write is omitted.
 //! Pattern tracks: `PatternTrack.queryCycle` samples the `:pattern` node
 //! over this tick's enclosing cycle (1 cycle = 1 bar, identity), fronted by
 //! the same fixed scratch as exprs, and `PatternTrack.sampleAt` selects the
@@ -458,21 +460,30 @@ pub const Evaluator = struct {
     ///
     /// Tempo-mapped scores wrap in SECONDS before the one conversion
     /// (the it/01 seam): tick-wrapping a raw conversion would read loop
-    /// iteration 2 at the final segment's tempo. The wrapped value lands
-    /// in [0, dur] by construction, so `evalTicks`'s tick-domain wrap
-    /// below is at most an exact boundary fold (dur ≡ 0 under loop).
-    /// Constant scores keep the historical convert-then-tick-wrap path
-    /// bit-for-bit (the degenerate pin).
+    /// iteration 2 at the final segment's tempo. Under `:end loop` the
+    /// wrapped value lands in [0, dur] by construction, so `evalTicks`'s
+    /// tick-domain wrap below is at most an exact boundary fold (dur ≡ 0
+    /// under loop). A mapped `:end hold` is the one landing that does NOT
+    /// convert: at or past `loop_secs` the playhead sits on `dur` itself,
+    /// because `loop_secs` is `secondsFromTick(dur)` and the round trip
+    /// back through the one mul+floor is no inverse — on a map whose
+    /// numbers are not dyadic-exact it comes back one tick short, so a
+    /// converted clamp never reached the final tick (a key or an onset ON
+    /// `:dur` never landed). Below the edge the clock takes the plain
+    /// seam, untouched. Constant scores keep the historical
+    /// convert-then-tick-wrap path bit-for-bit (the degenerate pin).
     pub fn evalSeconds(self: *Evaluator, seconds: f64) Error![]const Writes.Entry {
         const transport = &self.transport;
         const map = &transport.map;
         if (map.segments.len > 1 and transport.dur != null) {
+            const dur = transport.dur.?;
             const loop_secs = transport.loop_secs.?; // compile computed it with dur
-            const wrapped = switch (transport.end) {
-                .loop => TimeMap.loopSeconds(seconds, loop_secs),
-                .hold => TimeMap.holdSeconds(seconds, loop_secs),
-            };
-            return self.evalTicks(try map.tickFromSeconds(wrapped));
+            switch (transport.end) {
+                .loop => return self.evalTicks(try map.tickFromSeconds(TimeMap.loopSeconds(seconds, loop_secs))),
+                // A NaN clock is never ≥ the edge: it flows on to the
+                // conversion's NonFiniteTime guard like every other path.
+                .hold => if (seconds >= loop_secs) return self.evalTicks(dur),
+            }
         }
         const t = try map.tickFromSeconds(seconds);
         return self.evalTicks(t);
@@ -840,7 +851,7 @@ fn evalKeyTrack(table: *const TrackTable, track: *const TrackTable.Track, t: Tic
 /// last `:at` cursor (indexed by track position); periodic schedules divide
 /// and never touch it.
 ///
-/// Lanes, in the frozen order, truncated to the target's `ncomp`:
+/// Lanes, in the frozen order:
 ///   [0] phase       — `(t − event)/span` ∈ [0,1); a periodic schedule
 ///       always has a next event (span = `every`), the last explicit `:at`
 ///       event holds 1.0;
@@ -850,6 +861,15 @@ fn evalKeyTrack(table: *const TrackTable, track: *const TrackTable.Track, t: Tic
 ///   [3] beats-since — `(t − event)/ppb` (= `map.beatOf`).
 /// Each derives from an i64 tick delta through ONE f64 division (the eval
 /// seam) and is narrowed to f32 only here at emission.
+///
+/// The row's `trigger_output` selects which lanes reach the target:
+///   * `packet` — lanes `[0..ncomp)`, the prefix of that order (the only
+///     behavior before `:output` existed; a scalar target reads phase);
+///   * `age`    — lane [3] ALONE, in `value[0]` (the row is scalar by
+///     construction — compile's arity rule, re-asserted by `'PACB'`).
+/// Both spellings evaluate the same four lanes from the same event, so a
+/// scalar age is the packet's fourth component bit for bit: one search,
+/// one `since`, one `map.beatOf`, one narrowing — never a second formula.
 fn evalTrigger(
     map: *const TimeMap,
     track: *const TrackTable.Track,
@@ -904,7 +924,17 @@ fn evalTrigger(
         .ncomp = track.ncomp,
         .value = .{ 0, 0, 0, 0 },
     };
-    for (0..track.ncomp) |c| entry.value[c] = @floatCast(lanes[c]);
+    switch (track.trigger_output) {
+        // The packet's leading `ncomp` lanes.
+        .packet => {
+            for (0..track.ncomp) |c| entry.value[c] = @floatCast(lanes[c]);
+        },
+        // The fourth lane alone, in the scalar's slot.
+        .age => {
+            std.debug.assert(track.ncomp == 1); // compile's arity rule, re-proven by 'PACB' decode
+            entry.value[0] = @floatCast(lanes[3]);
+        },
+    }
     return entry;
 }
 

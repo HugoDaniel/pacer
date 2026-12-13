@@ -15,8 +15,14 @@
 //!     [section_count u32]
 //!     section_count × { id u32, off u32, len u32 }   ; off from buffer start
 //!
-//! `required_features` bit0 = pattern tracks are present. All other bits
-//! are reserved and MUST be zero; a decoder refuses unknown set bits.
+//! `required_features` bit0 = pattern tracks are present. bit1 = the
+//! trigger-output extension: at least one `'TRAK'` trigger row carries a
+//! non-default `:output` (`trig_output != 0`, read at the record's +16
+//! byte). All other bits are reserved and MUST be zero; a decoder refuses
+//! unknown set bits — which is how a runtime that predates `:output`
+//! rejects such a pack AT THE HEADER, before a record is read or a frame
+//! is played. A pack with bit1 clear is byte-for-byte the pre-extension
+//! encoding: every trigger row's `trig_output` is 0 (`packet`).
 //!
 //! The directory is EXACT, not merely well-formed: it begins immediately
 //! after the 16-byte header (`off[0] == 16 + 12 × section_count`), sections
@@ -133,8 +139,13 @@ pub const VERSION: u32 = 1;
 
 /// Required-feature bit 0: at least one `:pattern` track is present.
 pub const FEATURE_PATTERN_TRACKS: u32 = 1 << 0;
+/// Required-feature bit 1: at least one `'TRAK'` trigger row carries a
+/// non-default `:output` (`trig_output != 0`). A decoder that predates
+/// the extension knows only bit0, so it refuses the pack as
+/// `unsupported_features` before touching a record.
+pub const FEATURE_TRIGGER_OUTPUT: u32 = 1 << 1;
 /// Every feature bit this decoder understands. Unknown set bits refuse.
-pub const KNOWN_FEATURES: u32 = FEATURE_PATTERN_TRACKS;
+pub const KNOWN_FEATURES: u32 = FEATURE_PATTERN_TRACKS | FEATURE_TRIGGER_OUTPUT;
 
 /// Fixed file header: magic, version, required_features, section_count.
 pub const HEADER_LEN: usize = 16;
@@ -953,6 +964,21 @@ pub const SOURCE_PATTERN: u8 = 3;
 pub const TRIG_PERIODIC: u8 = 0;
 pub const TRIG_EXPLICIT: u8 = 1;
 
+/// The `trig_output` byte a `'TRAK'` trigger row may carry, by name — the
+/// `TrackTable.TriggerOutput` ordinals spelled as plain integers for the
+/// pre-scan's range check (the enum itself, not a copy, is what the
+/// decoded row carries).
+pub const TRIG_OUTPUT_PACKET: u8 = @intFromEnum(TrackTable.TriggerOutput.packet);
+pub const TRIG_OUTPUT_AGE: u8 = @intFromEnum(TrackTable.TriggerOutput.age);
+
+comptime {
+    // `packet` must be 0: every pre-`:output` trigger row spells it with
+    // a zero byte, which is what keeps a bit1-clear pack byte-identical.
+    std.debug.assert(TRIG_OUTPUT_PACKET == 0);
+    // …and `age` is the last ordinal the format knows.
+    std.debug.assert(TRIG_OUTPUT_AGE == @typeInfo(TrackTable.TriggerOutput).@"enum".fields.len - 1);
+}
+
 /// One `(scene …)` window, decoder-side: the span-carrying field of
 /// `TrackTable.Scene` never crosses the wire (§A O-a), so this is the
 /// whole 16-byte `'SCEN'` record.
@@ -974,13 +1000,17 @@ pub const DecodedSource = union(enum) {
     pattern: []const u8,
 };
 
-/// One `'TRAK'` row (frozen representation, T2.1).
+/// One `'TRAK'` row (frozen representation, T2.1). `trigger_output` is the
+/// row's `trig_output` byte (`packet` on every pre-`:output` pack and on
+/// every non-trigger row); an `age` row is scalar — the pairing is proven
+/// here, so the runtime's materializer copies the field verbatim.
 pub const DecodedTrack = struct {
     target_id: u16,
     registry: u8,
     ncomp: u8,
     scene: u16,
     source: DecodedSource,
+    trigger_output: TrackTable.TriggerOutput = .packet,
 };
 
 /// A payload slice exactly as the `'TRAK'` record spells it — the T2.4
@@ -1063,8 +1093,8 @@ fn joinEntry(registry: *const RegistryStage, id: u16) ?JoinEntry {
 /// never a trap. Validation, in order: counts over caps; canonical
 /// presence (a present section here is never degenerate); the
 /// `'KEYS'`/`'TICK'` iff-consumers cross-check; per-record domains —
-/// source/trig_kind/ncomp ordinals, the registry join bound + the exact
-/// `(registry, ncomp)` triple of the joined entry (host join from
+/// source/trig_kind/trig_output ordinals, the registry join bound + the
+/// exact `(registry, ncomp)` triple of the joined entry (host join from
 /// `'REGS'` bytes, declared from `'DECL'` records), `scene` `NO_SCENE`
 /// or `< 'SCEN'` count (G10), per-source unused-field zero slack —
 /// key runs (≥ 1 key, strictly ascending, `|at| ≤ MAX_FOLDED_TICK`,
@@ -1072,7 +1102,9 @@ fn joinEntry(registry: *const RegistryStage, id: u16) ?JoinEntry {
 /// `every ∈ 1..MAX_TICK`, `|offset| ≤ MAX_FOLDED_TICK`; explicit
 /// non-empty, strictly ascending, `|tick| ≤ MAX_FOLDED_TICK`
 /// (the scened fold envelope), slice-bounded, and non-overlapping — the
-/// section is the concatenation of every schedule); scene window ends checked-added;
+/// section is the concatenation of every schedule; an `age` output on a
+/// non-scalar row — compile's arity rule, re-proven — is `trigger_invalid`);
+/// scene window ends checked-added;
 /// `'EMIT'` lane ordinals ≤ 4, unique (G10), reserved zero, joined.
 /// `'KEYS'` `ease_ref` is checked against the synthesized linear default
 /// when `'EASE'` is absent (T2.5 owns the real-table bound); `'EASE'`,
@@ -1124,6 +1156,7 @@ pub fn decodeRecords(
     var has_keys_track = false;
     var has_explicit = false;
     var has_pattern = false;
+    var has_trigger_output = false;
     if (trak_sec) |s| {
         _ = try sectionPayload(bytes, s, refusal);
         for (0..trak_count) |i| {
@@ -1135,6 +1168,16 @@ pub fn decodeRecords(
             }
             if (kind > TRIG_EXPLICIT) {
                 return fail(refusal, .record_invalid, at + 5);
+            }
+            // A trigger row's `trig_output` rides its +16 byte (the slot
+            // every other source spends on a payload offset, which a
+            // trigger never has). An ordinal above the last one the
+            // format knows is the same class as an unknown source byte.
+            if (src == SOURCE_TRIGGER) {
+                if (bytes[at + 16] > TRIG_OUTPUT_AGE) {
+                    return fail(refusal, .record_invalid, at + 16);
+                }
+                if (bytes[at + 16] != TRIG_OUTPUT_PACKET) has_trigger_output = true;
             }
             if (src == SOURCE_KEYS) {
                 has_keys_track = true;
@@ -1155,9 +1198,20 @@ pub fn decodeRecords(
     // iff a pattern track exists. The producer sets it from the track
     // table, so a disagreement is producer-impossible — the two
     // spellings must agree (unknown bits were already refused by
-    // `parseDirectory`; only bit0 can be set here).
+    // `parseDirectory`).
     if ((directory.required_features & FEATURE_PATTERN_TRACKS != 0) != has_pattern) {
         return fail(refusal, .non_canonical, if (has_pattern and trak_sec != null)
+            trak_sec.?.off
+        else
+            8);
+    }
+    // bit1, the same iff rule for the trigger-output extension: set iff a
+    // trigger row carries a non-default output. A set bit over an
+    // all-`packet` table claims a feature nobody uses; a clear bit over
+    // an `age` row is exactly the lie a pre-`:output` runtime must never
+    // be handed — it would play the row as a packet (phase on a scalar).
+    if ((directory.required_features & FEATURE_TRIGGER_OUTPUT != 0) != has_trigger_output) {
+        return fail(refusal, .non_canonical, if (has_trigger_output and trak_sec != null)
             trak_sec.?.off
         else
             8);
@@ -1335,8 +1389,20 @@ pub fn decodeRecords(
                     track.source = if (source == SOURCE_EXPR) .{ .expr = &.{} } else .{ .pattern = &.{} };
                 },
                 SOURCE_TRIGGER => {
-                    if (payload_off != 0) return fail(refusal, .record_invalid, at + 16);
+                    // `trig_output u8` rides the low byte of the payload-
+                    // offset word; the three bytes above it are pad. The
+                    // ordinal itself was validated by the pre-scan.
+                    if (payload_off >> 8 != 0) return fail(refusal, .record_invalid, at + 17);
+                    const output: TrackTable.TriggerOutput = @enumFromInt(@as(u8, @truncate(payload_off)));
                     if (payload_len != 0) return fail(refusal, .record_invalid, at + 20);
+                    // `age` writes ONE lane: compile refuses it on a wider
+                    // target (`target_arity_mismatch`), so a pack spelling
+                    // the pairing is refused the same way — before any
+                    // runtime can read components 2..n off a scalar write.
+                    if (output == .age and ncomp != 1) {
+                        return fail(refusal, .trigger_invalid, at + 16);
+                    }
+                    track.trigger_output = output;
                     if (trig_kind == TRIG_PERIODIC) {
                         if (key_start != 0) return fail(refusal, .record_invalid, at + 8);
                         if (key_len != 0) return fail(refusal, .record_invalid, at + 12);
@@ -2224,8 +2290,9 @@ fn walkPayloadStructurally(
 /// evaluable but never a compiled tree.
 pub const DecodedScore = struct {
     arena: std.heap.ArenaAllocator,
-    /// The header's feature word (bit0 = pattern tracks), already
-    /// cross-checked against the track table by `decodeRecords`.
+    /// The header's feature word (bit0 = pattern tracks, bit1 = the
+    /// trigger-output extension), already cross-checked against the track
+    /// table by `decodeRecords`.
     required_features: u32,
     /// The final transport: the T2.2 rebuild with `'EMIT'` folded in
     /// (the lanes were `RecordsStage.emit`, arena-owned like everything
@@ -2268,8 +2335,10 @@ fn lanesEq(a: [4]f32, b: [4]f32) bool {
 /// key-range rule (B1/G9: a keys track's PACM range IS the `'TRAK'`
 /// fields; every other source's meta range is the constant `(0,0)`,
 /// never compared against a real `'TICK'` slice), key content, control
-/// identity/values, the shared scene fields, and `'EASE'`/`'TMPO'`
-/// presence + content. Documented spans and source strings (name spans,
+/// identity/values, the shared scene fields, `'EASE'`/`'TMPO'`
+/// presence + content, and each trigger row's `:output` (`'TRAK'`'s
+/// `trig_output` byte against the `'TOUT'` section). Documented spans and
+/// source strings (name spans,
 /// value spans, track spans) are TRUSTED, never cross-checked: the
 /// decoder has no source text, and those fields are anchors for a
 /// consumer that does. Returns the refusal code (always
@@ -2317,6 +2386,15 @@ pub fn verifyRouting(view: *const Pacm.MetaView, score: *const DecodedScore) ?Re
                 if (@intFromEnum(meta.source) != want) return .meta_incoherent;
                 if (meta.key_start != 0 or meta.key_len != 0) return .meta_incoherent;
             },
+        }
+        // A trigger row's `:output` is spelled twice — the `'TRAK'`
+        // `trig_output` byte (the operative one) and the PACM `'TOUT'`
+        // section (absent record = `packet`) — and both must agree: the
+        // metadata a host reads may not call a row a packet trigger the
+        // runtime evaluates as an age one.
+        if (track.source == .trigger) {
+            const meta_output = view.triggerOutput(i) orelse .packet;
+            if (@intFromEnum(meta_output) != @intFromEnum(track.trigger_output)) return .meta_incoherent;
         }
     }
 
@@ -2513,6 +2591,7 @@ pub fn pacmWorstCase(comptime str_allowance: usize) usize {
     const scene_rec_len = 24;
     const tempo_rec_len = 16;
     const snam_len_field = 4;
+    const tout_rec_len = 8;
     // Abi.MAX_DOC_SIZE, frozen copy — the source-document bound the
     // aggregate name bytes can never exceed.
     const max_doc_size = 256 * 1024;
@@ -2525,7 +2604,8 @@ pub fn pacmWorstCase(comptime str_allowance: usize) usize {
         meta_section_header_len + 4 + MAX_EASE_PROGRAMS * PACM_EASE_PROGRAM_LEN +
         4 + MAX_KEYS * 2 +
         meta_section_header_len + 4 + MAX_TEMPO_SEGMENTS * tempo_rec_len +
-        meta_section_header_len + 4 + MAX_SCENES * snam_len_field + max_doc_size; // 'SNAM'
+        meta_section_header_len + 4 + MAX_SCENES * snam_len_field + max_doc_size + // 'SNAM'
+        meta_section_header_len + 4 + MAX_TRACKS * tout_rec_len; // 'TOUT'
 }
 
 /// The largest `'PACB'` file at every v1 cap, term by term in wire order.
@@ -2653,6 +2733,17 @@ test "Pacb: header defects refuse with the named reason" {
 
     buf = minimalFixture();
     putU32(&buf, 8, FEATURE_PATTERN_TRACKS | (@as(u32, 1) << 31));
+    try expectRefusal(&buf, .unsupported_features);
+
+    // The trigger-output bit is the newest KNOWN one (plan 16): it passes
+    // the directory, and the bit right above it is the next unknown — a
+    // runtime built from this decoder refuses THERE, before any record.
+    buf = minimalFixture();
+    putU32(&buf, 8, FEATURE_TRIGGER_OUTPUT);
+    const known = try parseDirectory(&buf, null);
+    try t.expectEqual(FEATURE_TRIGGER_OUTPUT, known.required_features);
+    buf = minimalFixture();
+    putU32(&buf, 8, KNOWN_FEATURES + 1);
     try expectRefusal(&buf, .unsupported_features);
 
     buf = minimalFixture();
@@ -2961,11 +3052,12 @@ test "Pacb: v1 caps are frozen and pacbWorstCase is the spec sum" {
     // exact totals pin every term, so a typo in a width/cap cannot hide
     // behind the growth property above. (The metadata wave's 'SNAM'
     // section added 262,412 bytes — 8 + 4 + 64×4 + the 256 KiB source
-    // bound — to both totals; measured by the compiler itself in the
-    // first post-change run: pacbWorstCase(0) printed as the `found`
-    // value of the old pin's failure.)
-    try t.expectEqual(@as(usize, 6_017_076), pacbWorstCase(0));
-    try t.expectEqual(@as(usize, 6_090_804), pacbWorstCase(64));
+    // bound — to both totals; Tide's 'TOUT' section added 2,060 — 8 + 4 +
+    // 256×8; each measured by the compiler itself in the first
+    // post-change run: pacbWorstCase(0) printed as the `found` value of
+    // the old pin's failure.)
+    try t.expectEqual(@as(usize, 6_019_136), pacbWorstCase(0));
+    try t.expectEqual(@as(usize, 6_092_864), pacbWorstCase(64));
 
     // The 'PAYL' term alone is the frozen 4 MiB cap plus its length prefix.
     try t.expect(pacbWorstCase(0) > MAX_PAYL_BYTES);
@@ -3992,8 +4084,9 @@ const RecordsSpec = struct {
     /// mutation. (A non-null `pacm` overrides it.)
     pacm_absent: bool = false,
     /// The header `required_features` word (producer truth: bit0 iff a
-    /// pattern track rides `trak`). Zero by default — fixtures without
-    /// pattern tracks.
+    /// pattern track rides `trak`, bit1 iff a trigger row carries a
+    /// non-default `trig_output`). Zero by default — fixtures without
+    /// either.
     features: u32 = 0,
     /// Spell a PRESENT zero-count `'DECL'` (the canonical-presence
     /// mutation under test); `decl` stays empty.
@@ -5044,6 +5137,183 @@ test "Pacb: the pattern-features bit must match pattern-track presence" {
         putU32(built.buf, 8, FEATURE_PATTERN_TRACKS);
         try expectRecordsRefusal(built.buf, .non_canonical);
     }
+}
+
+/// Decode `bytes`' records stage expecting a refusal and return the
+/// refusal's OFFSET — the located-diagnostic half `expectRecordsRefusal`
+/// leaves out (it pins the code alone).
+fn recordsRefusalOffset(bytes: []const u8, code: RefusalCode) !usize {
+    var refusal: Refusal = undefined;
+    const directory = try parseDirectory(bytes, null);
+    var registry = try decodeRegistry(t.allocator, bytes, &directory, &refusal);
+    defer registry.deinit();
+    const decoded = decodeRecords(t.allocator, bytes, &directory, &registry, &refusal);
+    if (decoded) |payload| {
+        var stage = payload;
+        stage.deinit();
+        return error.WronglyAccepted;
+    } else |err| {
+        try t.expectEqual(error.Refused, err);
+        try t.expectEqual(code, refusal.code);
+    }
+    return refusal.offset;
+}
+
+/// The base fixture with its explicit trigger moved onto the scalar host
+/// entry (t-two) — the row shape `:output age` compiles to (the periodic
+/// trigger stays a two-lane packet row).
+fn baseScalarTrigger() RecordsBase {
+    var base = baseRecords();
+    base.trak[3].target_id = 1;
+    base.trak[3].registry = 1;
+    base.trak[3].ncomp = 1;
+    return base;
+}
+
+test "Pacb: a trigger row's trig_output decodes — age on a scalar row, packet when the byte is zero" {
+    const regs = try encodePact(t.allocator, &host_two);
+    defer t.allocator.free(regs);
+
+    // Producer truth: `required_features` bit1 is set iff a trigger row
+    // carries a non-default output, spelled in the record's +16 byte —
+    // the payload-offset slot a trigger never spends.
+    {
+        var base = baseScalarTrigger();
+        base.trak[3].payload_off = TRIG_OUTPUT_AGE;
+        const built = try buildBaseFixture(t.allocator, &base, regs);
+        defer t.allocator.free(built.buf);
+        putU32(built.buf, 8, FEATURE_TRIGGER_OUTPUT);
+
+        const directory = try parseDirectory(built.buf, null);
+        try t.expectEqual(FEATURE_TRIGGER_OUTPUT, directory.required_features);
+        var registry = try decodeRegistry(t.allocator, built.buf, &directory, null);
+        defer registry.deinit();
+        var stage = try decodeRecords(t.allocator, built.buf, &directory, &registry, null);
+        defer stage.deinit();
+
+        try t.expect(stage.tracks[3].trigger_output == .age);
+        // Every other row — the packet trigger included, and the
+        // non-trigger rows, which never carry the field — is the default.
+        for (stage.tracks[0..3]) |track| try t.expect(track.trigger_output == .packet);
+        // The mode is the row's own; the schedule rides unchanged.
+        try t.expectEqualSlices(i64, &.{ 5, 500, 5000 }, stage.tracks[3].source.trigger.at);
+    }
+    {
+        // A zero byte under a clear bit: the pre-`:output` spelling every
+        // frozen 0.2.0 pack carries, read as the default on every row.
+        var base = baseRecords();
+        const built = try buildBaseFixture(t.allocator, &base, regs);
+        defer t.allocator.free(built.buf);
+        const directory = try parseDirectory(built.buf, null);
+        try t.expectEqual(@as(u32, 0), directory.required_features);
+        var registry = try decodeRegistry(t.allocator, built.buf, &directory, null);
+        defer registry.deinit();
+        var stage = try decodeRecords(t.allocator, built.buf, &directory, &registry, null);
+        defer stage.deinit();
+        try t.expectEqual(@as(usize, 4), stage.tracks.len);
+        for (stage.tracks) |track| try t.expect(track.trigger_output == .packet);
+    }
+}
+
+test "Pacb: an unknown trig_output ordinal is record_invalid at the record's +16 byte" {
+    const regs = try encodePact(t.allocator, &host_two);
+    defer t.allocator.free(regs);
+
+    // Ordinals above the last one the format knows — the same class as
+    // an unknown source byte.
+    for ([_]u32{ TRIG_OUTPUT_AGE + 1, 0x7f, 0xff }) |bad| {
+        var base = baseScalarTrigger();
+        base.trak[3].payload_off = bad;
+        const built = try buildBaseFixture(t.allocator, &base, regs);
+        defer t.allocator.free(built.buf);
+        putU32(built.buf, 8, FEATURE_TRIGGER_OUTPUT);
+        const at = try recordsRefusalOffset(built.buf, .record_invalid);
+        try t.expectEqual(@as(usize, built.layout.trak) + 4 + 3 * TRAK_REC_LEN + 16, at);
+    }
+    // The three bytes above the ordinal are pad: any set byte is a
+    // defect located at the first pad byte, whatever the ordinal says.
+    for ([_]u32{ 0x100, 0x1_0000, 0x0100_0000, 0x0100_0101 }) |bad| {
+        var base = baseScalarTrigger();
+        base.trak[3].payload_off = bad;
+        const built = try buildBaseFixture(t.allocator, &base, regs);
+        defer t.allocator.free(built.buf);
+        // The feature word tells the truth about the +16 byte alone.
+        putU32(built.buf, 8, if (bad & 0xff != 0) FEATURE_TRIGGER_OUTPUT else 0);
+        const at = try recordsRefusalOffset(built.buf, .record_invalid);
+        try t.expectEqual(@as(usize, built.layout.trak) + 4 + 3 * TRAK_REC_LEN + 17, at);
+    }
+}
+
+test "Pacb: an age output on a non-scalar row is trigger_invalid — compile's arity rule, re-proven" {
+    const regs = try encodePact(t.allocator, &host_two);
+    defer t.allocator.free(regs);
+
+    // Row 2 is the periodic trigger (a two-lane target), row 3 the
+    // explicit one (three lanes). `age` writes ONE lane: a pack spelling
+    // the pairing is refused before a runtime reads components 2..n off
+    // a scalar write.
+    for ([_]usize{ 2, 3 }) |row| {
+        var base = baseRecords();
+        base.trak[row].payload_off = TRIG_OUTPUT_AGE;
+        const built = try buildBaseFixture(t.allocator, &base, regs);
+        defer t.allocator.free(built.buf);
+        putU32(built.buf, 8, FEATURE_TRIGGER_OUTPUT);
+        const at = try recordsRefusalOffset(built.buf, .trigger_invalid);
+        try t.expectEqual(@as(usize, built.layout.trak) + 4 + row * TRAK_REC_LEN + 16, at);
+    }
+}
+
+test "Pacb: the trigger-output bit must match a non-default trig_output (non_canonical)" {
+    const regs = try encodePact(t.allocator, &host_two);
+    defer t.allocator.free(regs);
+
+    // Bit1 CLEAR over an age row: the lie a pre-`:output` runtime must
+    // never be handed — it would pass that runtime's header check and
+    // play the row as a packet (phase on a scalar). Located at 'TRAK',
+    // the section whose record disagrees with the header.
+    {
+        var base = baseScalarTrigger();
+        base.trak[3].payload_off = TRIG_OUTPUT_AGE;
+        const built = try buildBaseFixture(t.allocator, &base, regs);
+        defer t.allocator.free(built.buf);
+        const at = try recordsRefusalOffset(built.buf, .non_canonical);
+        try t.expectEqual(@as(usize, built.layout.trak), at);
+    }
+    // Bit1 SET over an all-packet table: a claimed feature nobody uses.
+    // Located at the header word itself.
+    {
+        var base = baseRecords();
+        const built = try buildBaseFixture(t.allocator, &base, regs);
+        defer t.allocator.free(built.buf);
+        putU32(built.buf, 8, FEATURE_TRIGGER_OUTPUT);
+        const at = try recordsRefusalOffset(built.buf, .non_canonical);
+        try t.expectEqual(@as(usize, 8), at);
+    }
+}
+
+test "Pacb: a compiled :output age score decodes with its mode on the row" {
+    const source: [:0]const u8 =
+        \\(transport :bpm 120 :meter [4 4] :dur 4bar :end loop)
+        \\(track :target t-two
+        \\  (key :at 0b :value 0.5))
+        \\(trigger :target t-two :at [1b 2b] :output age)
+        \\(trigger :target t-one :every 1b)
+    ;
+    var a = try compileWithPacm(t.allocator, source, &host_two);
+    defer a.r.deinit();
+    defer t.allocator.free(a.pacm);
+    const built = try buildScoreFixture(t.allocator, &a.r, &host_two, &.{}, a.pacm);
+    defer t.allocator.free(built.buf);
+
+    var score = try decode(t.allocator, built.buf, null);
+    defer score.deinit();
+
+    // Top-level tracks, then the top-level triggers, in source order.
+    try t.expectEqual(@as(usize, 3), score.tracks.len);
+    try t.expectEqual(FEATURE_TRIGGER_OUTPUT, score.required_features);
+    try t.expect(score.tracks[0].trigger_output == .packet); // keys: never a trigger
+    try t.expect(score.tracks[1].trigger_output == .age);
+    try t.expect(score.tracks[2].trigger_output == .packet);
 }
 
 test "Pacb: KEYS and TICK presence must match their track consumers" {
@@ -6871,6 +7141,9 @@ fn buildScoreFixture(
             .ncomp = track.ncomp,
             .scene = track.scene,
         };
+        // A trigger row's `trig_output` rides the payload-offset slot a
+        // trigger never spends (its low byte; the pad above stays zero).
+        if (track.source == .trigger) rec.payload_off = @intFromEnum(track.trigger_output);
         switch (track.source) {
             .keys => |ks| {
                 rec.source = SOURCE_KEYS;
@@ -6922,6 +7195,9 @@ fn buildScoreFixture(
     var features: u32 = 0;
     for (table.tracks) |track| {
         if (track.source == .pattern) features = FEATURE_PATTERN_TRACKS;
+        if (track.source == .trigger and track.trigger_output != .packet) {
+            features |= FEATURE_TRIGGER_OUTPUT;
+        }
     }
 
     return buildRecordsFixture(alloc, .{
@@ -7351,6 +7627,109 @@ test "Pacb: per-track PACM lies refuse meta_incoherent" {
     repointPacmFnv(built.buf, built.layout);
     try expectDecodeRefusal(built.buf, .meta_incoherent);
     pacm[tr0 + 4] = SOURCE_KEYS;
+}
+
+/// The smallest score with one scalar trigger, spelled with either
+/// output — same rows, same targets, only the mode (and its `'TOUT'`
+/// record) differing.
+const tide_age_source: [:0]const u8 =
+    \\(transport :bpm 120 :meter [4 4] :dur 4bar :end loop)
+    \\(track :target t-two
+    \\  (key :at 0b :value 0.5))
+    \\(trigger :target t-two :at [1b 2b] :output age)
+;
+const tide_packet_source: [:0]const u8 =
+    \\(transport :bpm 120 :meter [4 4] :dur 4bar :end loop)
+    \\(track :target t-two
+    \\  (key :at 0b :value 0.5))
+    \\(trigger :target t-two :at [1b 2b] :output packet)
+;
+
+test "Pacb: 'TRAK' and 'TOUT' must agree on a trigger row's :output (meta_incoherent)" {
+    var age = try compileWithPacm(t.allocator, tide_age_source, &host_two);
+    defer age.r.deinit();
+    defer t.allocator.free(age.pacm);
+    var packet = try compileWithPacm(t.allocator, tide_packet_source, &host_two);
+    defer packet.r.deinit();
+    defer t.allocator.free(packet.pacm);
+
+    // Each direction: the records say one output, the embedded metadata
+    // the other. Both halves are individually well-formed and every other
+    // field agrees, so only the cross-check can refuse — the metadata a
+    // host reads may not call a row a packet trigger the runtime
+    // evaluates as an age one (or the reverse).
+    {
+        const built = try buildScoreFixture(t.allocator, &age.r, &host_two, &.{}, packet.pacm);
+        defer t.allocator.free(built.buf);
+        try expectDecodeRefusal(built.buf, .meta_incoherent);
+    }
+    {
+        const built = try buildScoreFixture(t.allocator, &packet.r, &host_two, &.{}, age.pacm);
+        defer t.allocator.free(built.buf);
+        try expectDecodeRefusal(built.buf, .meta_incoherent);
+    }
+    // …and each score with its own metadata loads, mode intact.
+    {
+        const built = try buildScoreFixture(t.allocator, &age.r, &host_two, &.{}, age.pacm);
+        defer t.allocator.free(built.buf);
+        var score = try decode(t.allocator, built.buf, null);
+        defer score.deinit();
+        try t.expect(score.tracks[1].trigger_output == .age);
+    }
+    {
+        const built = try buildScoreFixture(t.allocator, &packet.r, &host_two, &.{}, packet.pacm);
+        defer t.allocator.free(built.buf);
+        var score = try decode(t.allocator, built.buf, null);
+        defer score.deinit();
+        try t.expect(score.tracks[1].trigger_output == .packet);
+    }
+}
+
+test "Pacb: a malformed embedded 'TOUT' refuses meta_malformed with the checksum repointed" {
+    var a = try compileWithPacm(t.allocator, tide_age_source, &host_two);
+    defer a.r.deinit();
+    defer t.allocator.free(a.pacm);
+    const built = try buildScoreFixture(t.allocator, &a.r, &host_two, &.{}, a.pacm);
+    defer t.allocator.free(built.buf);
+    const pacm = built.buf[built.layout.pacm..];
+
+    // The tail frame: [id][len], then count(4) + one 8-byte record
+    // { track u32, output u8, pad×3 } naming the trigger row (index 1).
+    // Offsets are RELATIVE to the PACM blob, like every mutation below.
+    const tout = pacmSectionOff(pacm, Pacm.TOUT_SECTION_ID);
+    const rec = tout + 8 + 4;
+    try t.expectEqualSlices(u8, &.{ 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0 }, pacm[tout + 8 ..]);
+
+    // A count that does not account for the records the frame carries.
+    putU32(pacm, tout + 8, 2);
+    repointPacmFnv(built.buf, built.layout);
+    try expectDecodeRefusal(built.buf, .meta_malformed);
+    putU32(pacm, tout + 8, 1);
+
+    // The default spelled as a record, an ordinal past `age`, and a set
+    // pad byte: ways to write a byte the section never means.
+    for ([_]u8{ 0, 2, 0xff }) |bad| {
+        pacm[rec + 4] = bad;
+        repointPacmFnv(built.buf, built.layout);
+        try expectDecodeRefusal(built.buf, .meta_malformed);
+    }
+    pacm[rec + 4] = 1;
+    pacm[rec + 5] = 1;
+    repointPacmFnv(built.buf, built.layout);
+    try expectDecodeRefusal(built.buf, .meta_malformed);
+    pacm[rec + 5] = 0;
+
+    // A record naming a row that is not a trigger (track 0 is the keys
+    // row).
+    putU32(pacm, rec, 0);
+    repointPacmFnv(built.buf, built.layout);
+    try expectDecodeRefusal(built.buf, .meta_malformed);
+    putU32(pacm, rec, 1);
+
+    // Restored, the pack loads.
+    repointPacmFnv(built.buf, built.layout);
+    var score = try decode(t.allocator, built.buf, null);
+    score.deinit();
 }
 
 test "Pacb: the per-source key-range rule refuses meta_incoherent" {

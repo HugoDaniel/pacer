@@ -231,7 +231,14 @@ function renderMeta(meta, names) {
   if (t.dur !== null) out += ` :dur ${t.dur} :end ${t.end}`;
   for (const tr of meta.tracks) {
     out += `\n  (mtrack :id ${tr.targetId} :target ${names[tr.targetId]} :registry ${tr.registry}`;
-    out += ` :ncomp ${tr.ncomp} :source ${tr.source} :span [${tr.span.start} ${tr.span.end}]`;
+    out += ` :ncomp ${tr.ncomp} :source ${tr.source}`;
+    // A trigger's `:output` renders only when the blob CARRIES it: the
+    // decoder fills 'packet' in for every trigger the 'TOUT' section does
+    // not name — the default left unspoken — so what prints is exactly
+    // the non-default rows. The native runner's mirror, which walks the
+    // same section; pre-:output goldens stay byte-identical.
+    if (tr.output !== null && tr.output !== 'packet') out += ` :output ${tr.output}`;
+    out += ` :span [${tr.span.start} ${tr.span.end}]`;
     for (const k of tr.keys) {
       out += `\n    (mkey :at ${k.at} :value [${laneHex(k.value)}] :span [${k.span.start} ${k.span.end}])`;
     }

@@ -73,8 +73,13 @@ pass and casts the exports to the `PacerExports` typedef (`npm/pacer/src/types.j
 `'PACB'` is the table's one data-at-rest member: it does NOT cross the
 `pacer.wasm` boundary — `pacer pack` writes it offline and the playback
 runtime reads it. It is append-only under the same policy (a new section
-kind appends; a breaking layout change bumps its `VERSION`). Convention
-of record: `docs/binary-score.md` and `src/Pacb.zig`'s header.
+kind appends; a breaking layout change bumps its `VERSION`). An optional
+encoding an older runtime would misread rides a `required_features` bit,
+set iff the pack uses it: an older runtime then refuses the pack at the
+header instead of playing it wrong (bit0 `:pattern` tracks, bit1
+`:output age`), and a pack that does not use it is byte-identical to what
+it was. Convention of record: `docs/binary-score.md` and `src/Pacb.zig`'s
+header.
 
 **The CLI's JSON is deliberately NOT in this set.** Append-only exists because a
 second, independent implementation decodes those blobs; a format with two
@@ -108,13 +113,17 @@ with a corpus regen and a diff review:
   one documented op order (`start_sec_{i+1} = start_sec_i + Δtick/tps_i`, never
   reassociated); a ≤1-segment map takes the constant code path VERBATIM — the
   degenerate pin that keeps every pre-map score bit-identical.
-- **Seconds-domain wrap for mapped scores** — `:end loop`/`hold` under a tempo
-  map wrap host seconds first (IEEE-exact `@mod`/`@min` in `TimeMap.loopSeconds`
-  / `holdSeconds`, `loop_secs` computed once at compile), THEN convert once —
-  tick-wrapping would replay loop iteration 2 at the final segment's tempo.
-  Constant scores keep the historical tick-domain wrap in `Eval` bit-for-bit;
-  `evalTicks` always wraps ticks (they are musical positions — correct in both
-  worlds).
+- **Seconds-domain wrap for mapped scores** — `:end loop`/`hold` under a
+  tempo map act on host seconds first (`loop_secs` computed once at
+  compile). Loop wraps with the IEEE-exact `@mod` in `TimeMap.loopSeconds`,
+  THEN converts once — tick-wrapping would replay loop iteration 2 at the
+  final segment's tempo. Hold compares the clock with `loop_secs` and lands
+  on `dur` directly, never through a conversion: `secondsFromTick(dur)` fed
+  back through the `mul + floor` is not an inverse and can come back one
+  tick short, which kept a mapped score's final tick unreachable (a key or
+  an onset ON `:dur` never landed). Constant scores keep the historical
+  tick-domain wrap in `Eval` bit-for-bit; `evalTicks` always wraps ticks
+  (they are musical positions — correct in both worlds).
 - **Fixed-count bezier bisection** — `Easing` solves cubic-bezier with a fixed
   iteration count (no epsilon early-exit), so the result is bit-identical.
 - **Pinned `sjon.trig` kernels** — sin / cos / exp / pow route through SJON's

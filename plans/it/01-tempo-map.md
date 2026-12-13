@@ -133,6 +133,15 @@ Gate: `zig build verify` (all cases native+wasm) + npm gate + audit.
 
 ## Progress log
 
+- 2026-12-12 — **Hold edge corrected** (base `2bc5886`). The design clause
+  "`:end hold` → clamp `t` at `loop_secs`; then one seconds→ticks
+  conversion" did not hold in general: `loop_secs` converted back is one
+  tick short of `dur` whenever the map's numbers are not dyadic-exact, so
+  a held score never reached its final tick (the dyadic `tempo-map-hold`
+  case round-trips and could not see it). `evalSeconds` now lands on `dur`
+  structurally at or past `loop_secs`; `TimeMap.holdSeconds` is removed.
+  In-range conversion and the loop wrap are unchanged bit for bit. Record,
+  tests and goldens: [../tide/README.md](../tide/README.md) ("Fixed").
 - 2026-07-19 — **Phase 5 done — PLAN COMPLETE** (goldens + seams doc,
   reds first: the three new cases failed on missing goldens before
   `--update`). Cases: `tempo-map/` (two segments, a 2.5 s key landing

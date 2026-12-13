@@ -1,5 +1,43 @@
 # Changelog
 
+## 0.3.0
+
+### Added
+
+- **Scalar trigger age.** `(trigger … :output age)` lets one scalar target
+  read elapsed musical beats since the latest onset — bit-identical to the
+  fourth component of the four-lane trigger packet, and still omitted before
+  the first onset of a traversal. The default, `:output packet`, is unchanged.
+  `:output age` on a wider target is a located `target_arity_mismatch`
+  diagnostic; an unknown or malformed `:output` is a schema diagnostic.
+
+- **CLI compatibility check.** Use `pacer pack --target-runtime 0.2.0`
+  to reject scalar age before writing a pack for an older player. A
+  successful pack reports the PACB feature mask in `pack.required_features`.
+
+### Compatibility
+
+- A packed score with `:output age` sets `'PACB'`'s `required_features`
+  bit1. Runtimes up to 0.2.0 refuse such a pack at the header (`status` 1,
+  `reason` 2). Existing packet scores retain their 0.2.0 encoding.
+  Score metadata gains an optional `'TOUT'` section.
+  `meta.tracks[i].output` is `'packet'` or `'age'` for trigger tracks and
+  `null` for every other source.
+
+### Fixed
+
+- **A held score under a tempo map now reaches its final tick.** With a
+  `(tempo …)` map and `:end hold`, a clock at or past the score's end used
+  to stop one tick short of `:dur` whenever the map's numbers are not
+  exactly representable — 166 bpm is one such tempo. A keyframe or a trigger
+  onset placed on `:dur` never landed through `eval`, the `beat` lane froze
+  a tick early, and a scalar `:output age` read 12.999994 where the score
+  says 13. The text driver and the playback runtime now land on `:dur`
+  itself; every in-range time is unchanged bit for bit. Runtimes up to 0.2.0
+  keep the old behaviour.
+- A NaN clock on such a score returns no frame, as it does on every other
+  transport. It used to return the held final frame.
+
 ## 0.1.0 — 2026-10-25
 
 The first public release of Pacer: a deterministic animation and parameter

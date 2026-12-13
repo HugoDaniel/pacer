@@ -1,0 +1,14 @@
+; The Tide conductor's clock (120 bpm to 16b, then 166 bpm; 180180 ticks
+; per beat). Every sample time is an f64 whose one mul+floor lands on an EXACT
+; tick.
+; The shortened list: at 40b the age is 9.
+(target signal :registry 0 :ncomp 1)
+(times
+  "4024565C87B5F9D5" ; 22b — idle only
+  "40250F6BF3A9A379" ; 23b — age 0
+  "40250F6C36F94586" ; 23b + 1 tick
+  "402AD7E75346F094" ; 31b — age 0
+  "4030503159721ED8" ; 39b — age 8 (the removed onset leaves this one aging)
+  "4030ACB90F6BF3AA" ; 40b — age 9
+  "4032D7E75346F094" ; 46b — age 15
+)

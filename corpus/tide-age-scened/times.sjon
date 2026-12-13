@@ -1,0 +1,19 @@
+; Constant 120 bpm, 4/4: floor(seconds x 360360) is the tick, 180180 ticks
+; per beat. Every sample time is an f64 whose one mul+floor lands on an EXACT
+; tick.
+; The scene's exclusive end (12b) and its start (8b, before the first
+; onset) both leave the idle writer alone.
+(target signal :registry 0 :ncomp 1)
+(times
+  "400C000000000000" ; 7b — before the scene: idle only
+  "4010000000000000" ; 8b — the scene opens; before its first onset: idle only
+  "4011FFFF45C5D0BA" ; 9b − 1 tick
+  "4012000000000000" ; 9b — scene onset 1 (1b into the window): age 0
+  "4013000000000000" ; 9.5b — age 0.5
+  "4014000000000000" ; 10b — scene onset 2: age 0
+  "4016000000000000" ; 11b — age 1
+  "4017FFFF45C5D0BA" ; 12b − 1 tick — the last tick of the window
+  "4018000000000000" ; 12b — the scene ends: idle only
+  "401A000000000000" ; 13b — still closed
+  "4014000000000000" ; 10b AGAIN — a reverse seek into the window
+)

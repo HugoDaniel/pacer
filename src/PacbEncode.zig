@@ -29,7 +29,8 @@
 //!     at `16 + 12 × count`, buffer ends exactly at the last section.
 //!   * Every pad/reserved/unused byte is zero (the output buffer is
 //!     zero-allocated; writers touch only real fields).
-//!   * `required_features` bit0 iff a `:pattern` track exists.
+//!   * `required_features` bit0 iff a `:pattern` track exists, bit1 iff a
+//!     trigger row carries a non-default `:output` (`trig_output != 0`).
 //!
 //! Error set is `error{OutOfMemory}` alone (the frozen interface):
 //! `result.ok()` is a PRECONDITION (`Abi.encodeMeta` asserts the same).
@@ -361,6 +362,11 @@ pub fn encode(
             trak[at + 2] = track.registry;
             trak[at + 3] = track.ncomp;
             std.mem.writeInt(u16, trak[at + 6 ..][0..2], track.scene, .little);
+            // A trigger row's `trig_output` is its +16 byte (the payload-
+            // offset slot a trigger never uses; the three bytes above stay
+            // zero). `packet` spells 0, so a row without `:output` writes
+            // the same all-zero bytes it always did.
+            if (track.source == .trigger) trak[at + 16] = @intFromEnum(track.trigger_output);
             switch (track.source) {
                 .keys => |ks| {
                     trak[at + 4] = Pacb.SOURCE_KEYS;
@@ -580,7 +586,8 @@ fn canonicalRank(kind: Pacb.SectionKind) usize {
 /// it). Contiguity and exact end follow from the arithmetic, and the
 /// zero-filled output keeps every pad/reserved byte zero.
 /// `required_features` bit0 is set iff the table carries a `:pattern`
-/// track — the one header word with content.
+/// track and bit1 iff a trigger row carries a non-default `:output` —
+/// the one header word with content.
 fn assemble(
     gpa: std.mem.Allocator,
     bufs: []SectionBuf,
@@ -602,6 +609,9 @@ fn assemble(
     var features: u32 = 0;
     for (table.tracks) |track| {
         if (track.source == .pattern) features |= Pacb.FEATURE_PATTERN_TRACKS;
+        if (track.source == .trigger and track.trigger_output != .packet) {
+            features |= Pacb.FEATURE_TRIGGER_OUTPUT;
+        }
     }
     std.mem.writeInt(u32, out[0..4], Pacb.MAGIC, .little);
     std.mem.writeInt(u32, out[4..8], Pacb.VERSION, .little);
@@ -2285,6 +2295,95 @@ test "PacbEncode: a pattern track sets the feature bit and serializes its payloa
     try t.expectEqualSlices(u8, oracle.data, score.tracks[0].source.pattern);
 }
 
+test "PacbEncode: an :output age trigger sets feature bit1, rides TRAK +16 and decodes back" {
+    const source: [:0]const u8 =
+        \\(transport :bpm 120 :meter [4 4] :dur 4bar :end loop)
+        \\(track :target circle-radius
+        \\  (key :at 0b :value 5))
+        \\(trigger :target boom :at [1b 2b] :output age)
+        \\(trigger :target click :every 1b)
+        \\(trigger :target phase :at [3b] :output packet)
+    ;
+    var r = try compileForTest(t.allocator, source, &fixture_host);
+    defer r.deinit();
+    const table = &r.table.?;
+    try t.expectEqual(@as(usize, 4), table.tracks.len);
+
+    const bytes = try encode(t.allocator, &r, &fixture_host);
+    defer t.allocator.free(bytes);
+
+    // Header literals: magic 'PACB', VERSION 1, and bit1 ALONE.
+    try t.expectEqualSlices(u8, &.{ 0x50, 0x41, 0x43, 0x42 }, bytes[0..4]);
+    try t.expectEqualSlices(u8, &.{ 1, 0, 0, 0 }, bytes[4..8]);
+    try t.expectEqualSlices(u8, &.{ 2, 0, 0, 0 }, bytes[8..12]);
+
+    // 'TRAK': compile order — the keys row, then the three top-level
+    // triggers in source order. The ordinal rides the payload-offset
+    // word's low byte alone; the three bytes above it are pad.
+    const dir = try Pacb.parseDirectory(bytes, null);
+    const trak = dir.find(.trak).?;
+    try t.expectEqual(@as(u32, 4), std.mem.readInt(u32, bytes[trak.off..][0..4], .little));
+    const want_outputs = [_]u8{ 0, Pacb.TRIG_OUTPUT_AGE, 0, 0 };
+    for (want_outputs, 0..) |want, i| {
+        const at = trak.off + 4 + i * Pacb.TRAK_REC_LEN;
+        try t.expectEqualSlices(u8, &.{ want, 0, 0, 0 }, bytes[at + 16 ..][0..4]);
+    }
+
+    const again = try encode(t.allocator, &r, &fixture_host);
+    defer t.allocator.free(again);
+    try t.expectEqualSlices(u8, bytes, again);
+
+    var score = try Pacb.decode(t.allocator, bytes, null);
+    defer score.deinit();
+    try t.expectEqual(Pacb.FEATURE_TRIGGER_OUTPUT, score.required_features);
+    try t.expectEqual(@as(usize, 4), score.tracks.len);
+    for (table.tracks, score.tracks) |w, g| try t.expectEqual(w.trigger_output, g.trigger_output);
+    try t.expect(score.tracks[1].trigger_output == .age);
+
+    // The embedded 'PACM' ends in 'TOUT': one record naming the age row
+    // by its track index — the spelling an editor reads without the
+    // source. [count u32 = 1][track u32 = 1][output u8 = 1][pad×3].
+    const pacm = score.pacm;
+    const tail = pacm.len - (Abi.META_SECTION_HEADER_LEN + 4 + Abi.TOUT_REC_LEN);
+    try t.expectEqual(Abi.TOUT_SECTION_ID, std.mem.readInt(u32, pacm[tail..][0..4], .little));
+    try t.expectEqual(@as(u32, 4 + Abi.TOUT_REC_LEN), std.mem.readInt(u32, pacm[tail + 4 ..][0..4], .little));
+    try t.expectEqualSlices(u8, &.{ 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0 }, pacm[tail + Abi.META_SECTION_HEADER_LEN ..]);
+}
+
+test "PacbEncode: packet triggers keep bit1 clear, +16 zero, and emit no 'TOUT'" {
+    // The default and the spelled default are the same pack: no feature
+    // bit, a zero byte where the ordinal would ride, and no metadata
+    // section — the pre-extension encoding, byte for byte.
+    const source: [:0]const u8 =
+        \\(transport :bpm 120 :meter [4 4] :dur 4bar :end loop)
+        \\(track :target circle-radius
+        \\  (key :at 0b :value 5))
+        \\(trigger :target boom :at [1b 2b])
+        \\(trigger :target click :every 1b :output packet)
+    ;
+    var r = try compileForTest(t.allocator, source, &fixture_host);
+    defer r.deinit();
+
+    const bytes = try encode(t.allocator, &r, &fixture_host);
+    defer t.allocator.free(bytes);
+
+    try t.expectEqualSlices(u8, &.{ 0, 0, 0, 0 }, bytes[8..12]);
+    const dir = try Pacb.parseDirectory(bytes, null);
+    const trak = dir.find(.trak).?;
+    try t.expectEqual(@as(u32, 3), std.mem.readInt(u32, bytes[trak.off..][0..4], .little));
+    for (1..3) |i| {
+        const at = trak.off + 4 + i * Pacb.TRAK_REC_LEN;
+        try t.expectEqual(@as(u8, Pacb.SOURCE_TRIGGER), bytes[at + 4]);
+        try t.expect(allZero(bytes[at + 16 ..][0..4]));
+    }
+
+    var score = try Pacb.decode(t.allocator, bytes, null);
+    defer score.deinit();
+    try t.expectEqual(@as(u32, 0), score.required_features);
+    for (score.tracks) |track| try t.expect(track.trigger_output == .packet);
+    try t.expect(std.mem.indexOf(u8, score.pacm, "TOUT") == null);
+}
+
 test "PacbEncode: declared targets form the 'DECL' tail of an empty host join" {
     const source: [:0]const u8 =
         \\(transport :bpm 108 :meter [4 4] :dur 4bar :end loop)
@@ -2535,6 +2634,70 @@ test "PacbEncode: the three committed CLI fixtures re-encode byte-identical" {
         try t.expectEqualSlices(u8, want[pacm_fnv_off + 8 ..], bytes[pacm_fnv_off + 8 .. want.len]);
         try t.expectEqualSlices(u8, &snam_tail, bytes[want.len..]);
     }
+}
+
+test "PacbEncode: the frozen Tide packs re-encode byte-identical — 0.2.0's bit1-clear pair and the age pack" {
+    // tide-packet and tide-phase were packed by the 0.2.0 CLI BEFORE
+    // `:output` existed: a pack without an `age` row is byte-for-byte the
+    // pre-extension encoding — the compatibility claim behind
+    // `required_features` bit1. tide-age is the first pack that sets it,
+    // frozen here so the runtime tests and the incompatible-runtime
+    // check share one artifact with this pin. (The pack-time host join is
+    // the CLI's `--target` flag: these scores declare no targets.)
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const root = @import("build_options").repo_root;
+
+    const cases = [_]struct { name: []const u8, host: [1]Compile.Target, features: u32 }{
+        .{ .name = "tide-packet", .host = .{.{ .name = "jumpPacket", .ncomp = 4 }}, .features = 0 },
+        .{ .name = "tide-phase", .host = .{.{ .name = "signal", .ncomp = 1 }}, .features = 0 },
+        .{ .name = "tide-age", .host = .{.{ .name = "signal", .ncomp = 1 }}, .features = Pacb.FEATURE_TRIGGER_OUTPUT },
+    };
+    for (cases) |case| {
+        const src_path = try std.fmt.allocPrint(a, "{s}/tools/testdata/pacb/{s}.score.sjon", .{ root, case.name });
+        const pacb_path = try std.fmt.allocPrint(a, "{s}/tools/testdata/pacb/{s}.pacb", .{ root, case.name });
+        const src = try sjon.CappedRead.readFileZ(std.testing.io, src_path, a, 1 << 20);
+        const want = try sjon.CappedRead.readFile(std.testing.io, pacb_path, a, 1 << 20);
+
+        var r = try compileForTest(a, src, &case.host);
+        defer r.deinit();
+        var diags: std.ArrayList(Compile.Diagnostic) = .empty;
+        try preflight(a, &r, &diags);
+        try t.expectEqual(@as(usize, 0), diags.items.len);
+
+        const bytes = try encode(a, &r, &case.host);
+        try t.expectEqualSlices(u8, want, bytes);
+        try t.expectEqual(case.features, std.mem.readInt(u32, bytes[8..12], .little));
+
+        var score = try Pacb.decode(a, bytes, null);
+        defer score.deinit();
+        for (r.table.?.tracks, score.tracks) |w, g| {
+            try t.expectEqual(w.trigger_output, g.trigger_output);
+        }
+    }
+}
+
+test "PacbEncode: every truncated prefix of the frozen :output age pack is refused" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const root = @import("build_options").repo_root;
+    const pacb_path = try std.fmt.allocPrint(a, "{s}/tools/testdata/pacb/tide-age.pacb", .{root});
+    const want = try sjon.CappedRead.readFile(std.testing.io, pacb_path, a, 1 << 20);
+
+    // A cut anywhere — header, directory, a 'TRAK' row, the embedded
+    // 'PACM', inside the 'TOUT' record — refuses; nothing is read past
+    // the buffer end and no prefix plays.
+    for (0..want.len) |n| {
+        if (Pacb.decode(a, want[0..n], null)) |payload| {
+            var score = payload;
+            score.deinit();
+            return error.WronglyAccepted;
+        } else |_| {}
+    }
+    var whole = try Pacb.decode(a, want, null);
+    whole.deinit();
 }
 
 test "PacbEncode: long scene names ride the pack's embedded 'PACM' verbatim" {

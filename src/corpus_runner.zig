@@ -671,15 +671,22 @@ fn renderMetaBlob(
 
     for (0..m.track_count) |ti| {
         const track = m.track(ti);
-        w.print("\n  (mtrack :id {d} :target {s} :registry {d} :ncomp {d} :source {s} :span [{d} {d}]", .{
+        w.print("\n  (mtrack :id {d} :target {s} :registry {d} :ncomp {d} :source {s}", .{
             track.target_id,
             result.targets[track.target_id].name,
             track.registry,
             track.ncomp,
             @tagName(track.source),
-            track.span.start,
-            track.span.end,
         }) catch return error.OutOfMemory;
+        // A trigger's `:output` renders only when the blob CARRIES it —
+        // the `'TOUT'` section names the non-default rows alone, and an
+        // absent section is the default left unspoken (the mirror of
+        // harness.js, so both renderings stay byte-equal and every
+        // pre-`:output` golden stays byte-identical).
+        if (m.triggerOutput(ti)) |output| {
+            w.print(" :output {s}", .{@tagName(output)}) catch return error.OutOfMemory;
+        }
+        w.print(" :span [{d} {d}]", .{ track.span.start, track.span.end }) catch return error.OutOfMemory;
         for (0..track.key_len) |k| {
             const key = m.key(track.key_start + k);
             w.print("\n    (mkey :at {d} :value [", .{key.at}) catch return error.OutOfMemory;

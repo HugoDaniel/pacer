@@ -1,0 +1,15 @@
+; The Tide conductor's clock (120 bpm to 16b, then 166 bpm; 180180 ticks
+; per beat). Every sample time is an f64 whose one mul+floor lands on an EXACT
+; tick.
+; No idle track: the frames before the first onset (and after the reverse
+; seek) are EMPTY.
+(target signal :registry 0 :ncomp 1)
+(times
+  "0000000000000000" ; tick 0 — nothing writes
+  "4024565C87B5F9D5" ; 22b — before the first onset: nothing writes
+  "40250F6BB05A016C" ; 23b − 1 tick — still nothing
+  "40250F6BF3A9A379" ; 23b — the onset: age 0
+  "40273A9A3784A063" ; 26b — age 3
+  "4024565C87B5F9D5" ; 22b AGAIN — a reverse seek: nothing again
+  "4030ACB90F6BF3AA" ; 40b — age 1
+)

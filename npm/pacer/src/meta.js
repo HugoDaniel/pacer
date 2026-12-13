@@ -29,6 +29,10 @@ const PACM_EASE_OP_LEN = 20;
 const PACM_TEMPO_ID = 0x4f504d54; // 'TMPO' read little-endian
 const PACM_TEMPO_REC_LEN = 16;
 const PACM_SNAM_ID = 0x4d414e53; // 'SNAM' read little-endian
+const PACM_TOUT_ID = 0x54554f54; // 'TOUT' read little-endian
+const PACM_TOUT_REC_LEN = 8;
+/** Mirror of `TrackTable.TriggerOutput` (array index = wire ordinal). */
+const TRIGGER_OUTPUTS = /** @type {const} */ (['packet', 'age']);
 /** Mirror of `Easing.Op` (array index = wire op code). */
 const EASE_OPS = /** @type {const} */ ([
   'linear',
@@ -182,6 +186,14 @@ export function decodeMeta(buffer, ptr, len, docBytes, targetName) {
   let scenSeen = false;
   /** @type {string[] | null} Scene names from 'SNAM', in scene order. */
   let snamNames = null;
+  /** @type {boolean} One 'TOUT' at most — a repeat is a defect. */
+  let toutSeen = false;
+  /**
+   * The trigger rows a 'TOUT' record names, by track index — the
+   * non-default `:output`s. Absent from the map = the default 'packet'.
+   * @type {Map<number, import('./types.js').TriggerOutput>}
+   */
+  const toutOutputs = new Map();
   while (off < len) {
     const id = dv.getUint32(off, true);
     const plen = dv.getUint32(off + 4, true);
@@ -297,6 +309,62 @@ export function decodeMeta(buffer, ptr, len, docBytes, targetName) {
         );
       }
       snamNames = names;
+    } else if (id === PACM_TOUT_ID) {
+      // Trigger outputs: [count u32] + count × 8 { track u32, output u8,
+      // pad×3 }, one record per trigger row whose `:output` is not the
+      // default. The same strict contracts as the Zig decoders (Pacm.zig
+      // / Abi.decodeMeta): one 'TOUT', count accounting exactly, each
+      // record naming a REAL trigger row, strictly ascending, a KNOWN
+      // non-default ordinal, zero pad. Every refusal is a TypeError
+      // thrown by a bounds check — never an accidental DataView RangeError.
+      if (toutSeen) {
+        throw new TypeError("pacer: duplicate 'TOUT' section in meta blob");
+      }
+      toutSeen = true;
+      if (plen < 4) {
+        throw new TypeError("pacer: 'TOUT' payload too short for the count field");
+      }
+      if (body + plen > len) {
+        throw new TypeError("pacer: 'TOUT' section payload overruns the meta blob");
+      }
+      const count = dv.getUint32(body, true);
+      if (4 + count * PACM_TOUT_REC_LEN !== plen) {
+        throw new TypeError(
+          `pacer: 'TOUT' count ${count} does not account for its ${plen}-byte payload`,
+        );
+      }
+      // Present-but-empty is the degenerate spelling of the OMITTED
+      // section — the compiler never writes a frame with nothing to say.
+      if (count === 0) {
+        throw new TypeError("pacer: 'TOUT' section is present but empty");
+      }
+      let prevTrack = -1;
+      for (let i = 0; i < count; i++) {
+        const r = body + 4 + i * PACM_TOUT_REC_LEN;
+        const track = dv.getUint32(r, true);
+        const output = dv.getUint8(r + 4);
+        if (output === 0 || output >= TRIGGER_OUTPUTS.length) {
+          throw new TypeError(`pacer: 'TOUT' record ${i} carries output ordinal ${output}`);
+        }
+        if (dv.getUint8(r + 5) !== 0 || dv.getUint8(r + 6) !== 0 || dv.getUint8(r + 7) !== 0) {
+          throw new TypeError(`pacer: 'TOUT' record ${i} has non-zero pad bytes`);
+        }
+        if (track >= trackCount) {
+          throw new TypeError(`pacer: 'TOUT' record ${i} names track ${track} of ${trackCount}`);
+        }
+        if (rawTracks[track]?.source !== 'trigger') {
+          throw new TypeError(`pacer: 'TOUT' record ${i} names a non-trigger track ${track}`);
+        }
+        if (track <= prevTrack) {
+          throw new TypeError(`pacer: 'TOUT' records are not strictly ascending at record ${i}`);
+        }
+        prevTrack = track;
+        // In range by the ordinal check above.
+        const namedOutput = /** @type {import('./types.js').TriggerOutput} */ (
+          TRIGGER_OUTPUTS[output]
+        );
+        toutOutputs.set(track, namedOutput);
+      }
     }
     off = body + plen;
   }
@@ -314,12 +382,16 @@ export function decodeMeta(buffer, ptr, len, docBytes, targetName) {
 
   return {
     transport,
-    tracks: rawTracks.map((t) => ({
+    tracks: rawTracks.map((t, i) => ({
       targetId: t.targetId,
       name: targetName(t.targetId),
       registry: t.registry,
       ncomp: t.ncomp,
       source: t.source,
+      // A trigger's `:output`: what a 'TOUT' record spells, else the
+      // default 'packet' (an absent section IS the default). Every other
+      // source has no output choice at all.
+      output: t.source === 'trigger' ? (toutOutputs.get(i) ?? 'packet') : null,
       span: t.span,
       keys: keys.slice(t.keyStart, t.keyStart + t.keyLen),
     })),

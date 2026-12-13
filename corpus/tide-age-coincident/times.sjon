@@ -1,0 +1,16 @@
+; Constant 120 bpm, 4/4: floor(seconds x 360360) is the tick, 180180 ticks
+; per beat. Every sample time is an f64 whose one mul+floor lands on an EXACT
+; tick.
+; Coincident at 0b, 4b and 8b; parted from 12b on.
+(target jumpPacket :registry 0 :ncomp 4)
+(target signal :registry 0 :ncomp 1)
+(times
+  "0000000000000000" ; tick 0 — both fire at once: packet lane 4 = age = 0
+  "4008000000000000" ; 6b — both agree: 2
+  "4010000000000000" ; 8b — coincident again: 0
+  "4018000000000000" ; 12b — the periodic fires alone: packet 0, age 4
+  "401A000000000000" ; 13b — packet 1, age 5
+  "401C000000000000" ; 14b — the explicit fires alone: packet 2, age 0
+  "4020000000000000" ; 16b — packet 0, age 2
+  "4008000000000000" ; 6b AGAIN — a reverse seek
+)

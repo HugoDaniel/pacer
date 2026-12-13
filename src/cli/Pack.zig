@@ -287,8 +287,8 @@ pub fn write(
     try w.writeAll(",\n  \"pack\":{\"out\":");
     try Json.string(w, opts.out);
     try w.print(
-        ",\"bytes\":{d},\"sections\":{d},\"targets\":{{\"host\":{d},\"declared\":{d}}},\"pacm_bytes\":{d}}}",
-        .{ blob.len, info.sections, host_targets.len, declared_count, info.pacm_bytes },
+        ",\"bytes\":{d},\"sections\":{d},\"targets\":{{\"host\":{d},\"declared\":{d}}},\"pacm_bytes\":{d},\"required_features\":{d}}}",
+        .{ blob.len, info.sections, host_targets.len, declared_count, info.pacm_bytes, info.required_features },
     );
     try Envelope.writeTail(w);
     return Envelope.exitCode(ctx);
@@ -306,6 +306,7 @@ pub const SelfcheckError = Error || error{SelfcheckFailed};
 pub const Selfcheck = struct {
     sections: u8,
     pacm_bytes: usize,
+    required_features: u32,
 };
 
 fn selfcheckFail(err: *Writer, comptime fmt: []const u8, args: anytype) SelfcheckError {
@@ -388,10 +389,14 @@ fn selfCheck(
     if (!std.mem.eql(u8, fresh_regs, d.regs))
         return selfcheckFail(err, "'REGS' is not the canonical spelling of this host join", .{});
 
-    // Feature word: bit0 iff a pattern track exists.
+    // Feature word: bit0 iff a pattern track exists, bit1 iff a trigger
+    // row carries a non-default `:output`.
     var want_features: u32 = 0;
     for (table.tracks) |tk| {
-        if (tk.source == .pattern) want_features = pacer.Pacb.FEATURE_PATTERN_TRACKS;
+        if (tk.source == .pattern) want_features |= pacer.Pacb.FEATURE_PATTERN_TRACKS;
+        if (tk.source == .trigger and tk.trigger_output != .packet) {
+            want_features |= pacer.Pacb.FEATURE_TRIGGER_OUTPUT;
+        }
     }
     if (d.required_features != want_features)
         return selfcheckFail(err, "feature word {d}, expected {d}", .{ d.required_features, want_features });
@@ -422,13 +427,16 @@ fn selfCheck(
             return selfcheckFail(err, "emit lane differs from the compiled one", .{});
     }
 
-    // Tracks: identity fields plus the per-source routing (a keys
-    // track's run indexes; a trigger's schedule; expr/pattern presence).
+    // Tracks: identity fields (the trigger `:output` among them — the
+    // one lane choice a lost byte would turn into phase on a scalar) plus
+    // the per-source routing (a keys track's run indexes; a trigger's
+    // schedule; expr/pattern presence).
     if (table.tracks.len != d.tracks.len)
         return selfcheckFail(err, "{d} tracks decoded, compiled {d}", .{ d.tracks.len, table.tracks.len });
     for (table.tracks, d.tracks) |ct, cd| {
         if (ct.target_id != cd.target_id or ct.registry != cd.registry or
-            ct.ncomp != cd.ncomp or ct.scene != cd.scene)
+            ct.ncomp != cd.ncomp or ct.scene != cd.scene or
+            ct.trigger_output != cd.trigger_output)
             return selfcheckFail(err, "track identity differs from the compiled one", .{});
         const schedule_ok = switch (ct.source) {
             .keys => |ck| switch (cd.source) {
@@ -543,6 +551,7 @@ fn selfCheck(
     return .{
         .sections = directory.len,
         .pacm_bytes = d.pacm.len,
+        .required_features = d.required_features,
     };
 }
 

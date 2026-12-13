@@ -482,6 +482,10 @@ fn materialize(shell: *RtScore) bool {
             .ncomp = dt.ncomp,
             .source = source,
             .scene = dt.scene,
+            // The decoded `trig_output`, verbatim: an `age` row reaches
+            // the evaluator as the scalar the decoder proved it to be.
+            // (`packet` on every other row — the field's default.)
+            .trigger_output = dt.trigger_output,
         };
     }
     const controls = a.alloc(TrackTable.Control, shell.score.controls.len) catch return false;
@@ -994,6 +998,119 @@ test "rt_entry (g): binary-arm eval ≡ text-path eval across the three committe
         try t.expectEqual(@as(u32, 0), prt_exprFailures());
         unload();
     }
+}
+
+test "rt_entry (w): the frozen Tide packs load and eval ≡ the text path — 0.2.0's packet pair and the bit1 age pack" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const Pacm = @import("Pacm.zig");
+    const beat = RtSjon.Pattern.PPC / 4; // a 4/4 quarter on the tick grid
+
+    // The pack-time host join is the CLI's `--target` flag (the scores
+    // declare no targets). tide-packet/tide-phase were packed by the
+    // 0.2.0 CLI, before `:output` existed — an OLD pack on the NEW
+    // runtime; tide-age sets `required_features` bit1.
+    const cases = [_]struct { name: []const u8, host: []const PactCodec.Target, aged: bool }{
+        .{ .name = "tide-packet", .host = &.{.{ .name = "jumpPacket", .ncomp = 4 }}, .aged = false },
+        .{ .name = "tide-phase", .host = &.{.{ .name = "signal", .ncomp = 1 }}, .aged = false },
+        .{ .name = "tide-age", .host = &.{.{ .name = "signal", .ncomp = 1 }}, .aged = true },
+    };
+    // One tick before / on / after each onset (23b, 31b, 39b), the gaps
+    // between them, the hold tail (past :dur 13bar), and a reverse seek
+    // back before the first onset — the write-omission window, entered
+    // cold.
+    const sweep = [_]i64{
+        0,             22 * beat, 23 * beat - 1, 23 * beat,
+        23 * beat + 1, 26 * beat, 31 * beat - 1, 31 * beat,
+        31 * beat + 1, 35 * beat, 39 * beat - 1, 39 * beat,
+        39 * beat + 1, 45 * beat, 60 * beat,     22 * beat,
+    };
+    for (cases) |case| {
+        const fx = try readFixture(a, case.name);
+        var oracle = try compileOracleT(a, fx.src, case.host);
+        defer oracle.deinit(a);
+
+        const pact = PactCodec.encodeTargets(case.host, &targets_buffer) catch unreachable;
+        @memcpy(pacb_buffer[0..fx.pacb.len], fx.pacb);
+        try t.expectEqual(@as(u32, 0), prt_load(@intCast(fx.pacb.len), @intCast(pact.len)));
+
+        for (sweep) |tick| {
+            const want = oracle.evaluator.evalTicks(tick);
+            const got = rtFrame(tick);
+            t.expectEqualSlices(u8, std.mem.sliceAsBytes(want), std.mem.sliceAsBytes(got)) catch |err| {
+                std.debug.print("parity divergence: fixture {s} tick {d}\n", .{ case.name, tick });
+                return err;
+            };
+        }
+        try t.expectEqual(@as(u32, 0), prt_exprFailures());
+
+        // The meta the runtime serves carries the mode: an `age` record
+        // for the aged row of tide-age, no record anywhere else.
+        const served = Pacm.decode(prt_metaPtr()[0..prt_metaLen()]) orelse return error.TestExpectedDecode;
+        var aged_rows: usize = 0;
+        for (0..served.trackCount()) |i| {
+            if (served.track(i).source != .trigger) continue;
+            try t.expectEqual(case.aged, served.triggerOutput(i) != null);
+            if (served.triggerOutput(i)) |out| {
+                try t.expectEqual(Pacm.TriggerOutput.age, out);
+                aged_rows += 1;
+            }
+        }
+        try t.expectEqual(@as(usize, if (case.aged) 1 else 0), aged_rows);
+        unload();
+    }
+}
+
+test "rt_entry (x): an :output age pack the runtime cannot trust is refused at the header, the live score untouched" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const beat = RtSjon.Pattern.PPC / 4; // a 4/4 quarter on the tick grid
+
+    // A 0.2.0 pack is live…
+    const host = [_]PactCodec.Target{.{ .name = "signal", .ncomp = 1 }};
+    const pact = PactCodec.encodeTargets(&host, &targets_buffer) catch unreachable;
+    const held = try readFixture(a, "tide-phase");
+    @memcpy(pacb_buffer[0..held.pacb.len], held.pacb);
+    try t.expectEqual(@as(u32, 0), prt_load(@intCast(held.pacb.len), @intCast(pact.len)));
+    defer unload();
+    const before = try captureTicks(a, 26 * beat);
+
+    // …and the age pack arrives with a feature bit the runtime does not
+    // know — the bit above the trigger-output one. This is the same
+    // answer a runtime built before `:output` gives the real age pack
+    // (bit1 was unknown to it): refused at the HEADER, before a record
+    // is read or a frame played, and nothing of the live score moves.
+    const age = try readFixture(a, "tide-age");
+    const pack = try a.dupe(u8, age.pacb);
+    std.mem.writeInt(u32, pack[8..12], Pacb.KNOWN_FEATURES + 1, .little);
+    @memcpy(pacb_buffer[0..pack.len], pack);
+    try t.expectEqual(@as(u32, 1), prt_load(@intCast(pack.len), @intCast(pact.len)));
+    try t.expectEqual(@as(u32, 2), prt_loadError()); // unsupported_features
+    try t.expectEqualSlices(u8, before, try captureTicks(a, 26 * beat));
+
+    // The lie in the other direction — an `age` row under a CLEAR bit,
+    // the pack a pre-`:output` runtime would have accepted and played as
+    // a packet — is non-canonical for this one. Transactional too.
+    std.mem.writeInt(u32, pack[8..12], 0, .little);
+    @memcpy(pacb_buffer[0..pack.len], pack);
+    try t.expectEqual(@as(u32, 1), prt_load(@intCast(pack.len), @intCast(pact.len)));
+    try t.expectEqual(@as(u32, 4), prt_loadError()); // non_canonical
+    try t.expectEqualSlices(u8, before, try captureTicks(a, 26 * beat));
+
+    // Restored, the same bytes load — and the row is the scalar age:
+    // 26b is 3 beats after the 23b onset, where the packet's scalar
+    // projection would be its phase (0 ≤ phase < 1).
+    std.mem.writeInt(u32, pack[8..12], Pacb.FEATURE_TRIGGER_OUTPUT, .little);
+    @memcpy(pacb_buffer[0..pack.len], pack);
+    try t.expectEqual(@as(u32, 0), prt_load(@intCast(pack.len), @intCast(pact.len)));
+    // Table order: the idle keys writer (−1), then the trigger.
+    const aged = try captureFrameDecoded(a, 26 * beat);
+    try t.expectEqual(@as(usize, 2), aged.len);
+    try t.expectEqual(@as(f32, -1), aged[0].value[0]);
+    try t.expectEqual(@as(u8, 1), aged[1].ncomp);
+    try t.expectEqual(@as(f32, 3), aged[1].value[0]);
 }
 
 test "rt_entry (f): meta serves the score's own 'PACM' copy and moves across loads" {

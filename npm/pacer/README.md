@@ -22,6 +22,27 @@ npm install @mr_hugo/pacer
 The unscoped name `pacer` is already taken on npmjs; the scope keeps this
 package distinct. The JS API and subpaths are otherwise unchanged.
 
+## Changes in 0.3.0
+
+A scalar trigger can request elapsed beats since the latest onset.
+
+```sjon
+(transport :bpm 120 :meter [4 4] :dur 13bar :end hold)
+(tempo :at 4bar :bpm 166)
+(track :target jumpAge (key :at 0b :value -1 :ease hold))
+(trigger :target jumpAge :at [23b 31b 39b] :output age)
+```
+
+Bind `jumpAge` to a one-component target. The idle track writes −1 before
+the first onset. At 23.5b the trigger writes 0.5 and at 52b it writes 13.
+The default scalar output remains phase. Trigger metadata exposes
+`output` as `'packet'` or `'age'`. Other tracks report `null`.
+
+Use matching 0.3.0 compiler and runtime assets for age. The 0.2.0 player
+rejects age-enabled packs with status 1 and reason 2. Existing packs load
+unchanged. Both new drivers land on the exact final tick for mapped
+`:end hold` playback, including an onset at the end of the score.
+
 ## You supply the wasm bytes
 
 The package ships `pacer.wasm`, but the driver never fetches it for you — you
@@ -172,13 +193,13 @@ becomes a conformant host with an empty registry. It was published as
 ## Develop
 
 This package is the JS half of the [pacer](https://github.com/HugoDaniel/pacer)
-repo; `pacer.wasm` is built from the Zig sources by Zig **0.16.0** with a
-sibling SJON **1.5.0 or newer** checkout at `../SJON` (the 0.1.0 release pin
-is `v1.5.0`, revision `97e12f39d9e63d028aa9b124660cc4cfed4cc726`).
+repo. Start at its root with Zig **0.16.0**. The 0.3.0 build uses a sibling
+SJON **1.8.0** checkout at `../SJON`.
 
 ```sh
 git clone https://git.hugodaniel.com/hugo/SJON.git ../SJON
-git -C ../SJON checkout 97e12f39d9e63d028aa9b124660cc4cfed4cc726
+git -C ../SJON checkout 523cc36800f97bb949fa22cc1fc03ca771ae5ae7
+cd npm/pacer
 npm ci             # JS dev dependencies
 npm run build      # zig build wasm + wasm-rt → copy both in → emit .d.ts (types/)
 npm run typecheck  # tsc --noEmit over the JSDoc-typed source
@@ -215,7 +236,7 @@ and playwright's default testMatch never pick them up.
 packs: `prepublishOnly` runs `lint` + `typecheck` + `test`, then `prepack` runs
 `build` (so the published `pacer.wasm` is always freshly compiled from source).
 `publishConfig` targets the public npm registry with `access: public`, so a
-bare `npm publish` from `npm/pacer/` publishes the scoped package publicly.
+`npm publish --access public` from `npm/pacer/` publishes the scoped package publicly.
 The release procedure publishes the reviewed tarball instead, so npm cannot
 substitute a fresh rebuild.
 

@@ -1,0 +1,7 @@
+; A scened age trigger. The window [8b, 12b) gates the writes; the list is
+; scene-relative, so the onsets land at 9b and 10b on the transport.
+(transport :bpm 120 :meter [4 4] :dur 16bar :end hold)
+(track :target signal
+  (key :at 0bar :value -1 :ease hold))
+(scene :name solo :at 8b :dur 4b
+  (trigger :target signal :at [1b 2b] :output age))
